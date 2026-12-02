@@ -1,0 +1,6 @@
+{
+  "name": "Daybreak Tech",
+  "description": "Automated daily tech news video studio with holiday calendar intelligence and YouTube publishing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
