@@ -2,13 +2,20 @@ import fs from 'fs';
 import path from 'path';
 import type { DailyEdition, ScheduleConfig, StudioState } from '../src/types/studio.ts';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+export function getDataDir(): string {
+  const custom = (process.env.DAYBREAK_DATA_DIR || '').trim();
+  return custom ? path.resolve(custom) : path.resolve(process.cwd(), 'data');
+}
+
+const DATA_DIR = getDataDir();
 const MEDIA_DIR = path.resolve(DATA_DIR, 'media');
 const STATE_FILE = path.resolve(DATA_DIR, 'studio-state.json');
 
 const DEFAULT_CONFIG: ScheduleConfig = {
   enabled: true,
   dailyTimeLocal: '08:00',
+  eveningEnabled: true,
+  eveningTimeLocal: '20:00',
   timezone: 'America/Los_Angeles',
   autoRenderVideo: true,
   autoUploadToYouTube: false,
@@ -22,6 +29,8 @@ const DEFAULT_STATE: StudioState = {
   scheduleConfig: DEFAULT_CONFIG,
   editions: [],
   lastScheduledRunDate: null,
+  lastScheduledMorningDate: null,
+  lastScheduledEveningDate: null,
   lastError: null,
 };
 
@@ -62,6 +71,9 @@ export function readStudioState(): StudioState {
       scheduleConfig: { ...DEFAULT_CONFIG, ...(parsed.scheduleConfig ?? {}) },
       editions: Array.isArray(parsed.editions) ? parsed.editions : [],
       lastScheduledRunDate: parsed.lastScheduledRunDate ?? null,
+      lastScheduledMorningDate:
+        parsed.lastScheduledMorningDate ?? parsed.lastScheduledRunDate ?? null,
+      lastScheduledEveningDate: parsed.lastScheduledEveningDate ?? null,
       lastError: parsed.lastError ?? null,
     };
   } catch {
@@ -119,7 +131,9 @@ export function updateEdition(
 export function saveMediaBuffer(filename: string, buffer: Buffer): string {
   ensureDirs();
   const safePath = sanitizeMediaFilename(filename);
-  fs.writeFileSync(safePath, buffer);
+  const tmpPath = `${safePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, buffer);
+  fs.renameSync(tmpPath, safePath);
   return `/api/media/${path.basename(safePath)}`;
 }
 

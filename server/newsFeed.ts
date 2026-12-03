@@ -5,15 +5,45 @@ export interface FeedHeadline {
   summary: string;
 }
 
+const NAMED_HTML_ENTITIES: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+  rsquo: '’',
+  lsquo: '‘',
+  rdquo: '”',
+  ldquo: '“',
+  ndash: '–',
+  mdash: '—',
+  hellip: '…',
+};
+
+function decodeHtmlEntities(raw: string): string {
+  return raw.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (full, entity: string) => {
+    if (entity.startsWith('#x') || entity.startsWith('#X')) {
+      const code = Number.parseInt(entity.slice(2), 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : full;
+    }
+    if (entity.startsWith('#')) {
+      const code = Number.parseInt(entity.slice(1), 10);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : full;
+    }
+    return NAMED_HTML_ENTITIES[entity.toLowerCase()] ?? full;
+  });
+}
+
 function stripTags(raw: string): string {
-  return raw
+  const withoutTags = raw
     .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
+    .replace(/<[^>]+>/g, ' ');
+  return decodeHtmlEntities(decodeHtmlEntities(withoutTags))
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -49,9 +79,9 @@ async function fetchHackerNewsTop(): Promise<FeedHeadline[]> {
   };
   const out: FeedHeadline[] = [];
   for (const hit of data.hits ?? []) {
-    const title = (hit.title || '').trim();
+    const title = stripTags(hit.title || '');
     const url = (hit.url || hit.story_url || '').trim();
-    if (title && url.startsWith('https://')) {
+    if (title && (url.startsWith('https://') || url.startsWith('http://'))) {
       out.push({
         title,
         url,

@@ -1,14 +1,11 @@
 import 'dotenv/config';
 import fs from 'fs';
+import http from 'http';
 import path from 'path';
 import express from 'express';
 import { formatDateISOInTimezone, getNearestHoliday } from './server/holidays.ts';
 import { generateDailyTechBriefing, computeProportionalTimings } from './server/gemini.ts';
 import { splitIntoSpokenChunks, synthesizeKokoroSegments, type SegmentScriptInput } from './server/kokoro.ts';
-import {
-  isServerRendererAvailable,
-  renderBothFormatsOnServer,
-} from './server/ffmpegRenderer.ts';
 import {
   getMediaFilePath,
   mutateStudioState,
@@ -21,19 +18,17 @@ import {
   buildGoogleOfflineAuthUrl,
   clearStoredRefreshToken,
   exchangeCodeAndSaveRefreshToken,
-  getCronEndpointUrl,
   getGoogleOAuthCredentials,
   getOAuthCallbackUrl,
   getStoredOAuthMeta,
-  isCronConfigured,
   refreshStoredChannelInfo,
   uploadEditionFileWithPersistentOAuth,
-  verifyCronSecretHeader,
   verifySignedOAuthState,
 } from './server/youtubeAuthStore.ts';
 import type {
   BackdropTheme,
   DailyEdition,
+  EditionSlot,
   PrivacyStatus,
   ScheduleConfig,
   VoiceMode,
@@ -47,7 +42,8 @@ const VALID_BACKDROPS: BackdropTheme[] = ['studio', 'silicon', 'holiday'];
 const VALID_PRIVACY: PrivacyStatus[] = ['private', 'unlisted', 'public'];
 
 let generationInProgress = false;
-let lastScheduledAttemptDate: string | null = null;
+let lastAttemptMorningDate: string | null = null;
+let lastAttemptEveningDate: string | null = null;
 let schedulerBackoffUntilMs = 0;
 
 function buildSegmentInputsFromLegacyEdition(ed: DailyEdition): SegmentScriptInput[] {
@@ -109,8 +105,87 @@ function buildSegmentInputsFromLegacyEdition(ed: DailyEdition): SegmentScriptInp
   ];
 }
 
+function buildSegmentInputsForEdition(ed: DailyEdition): SegmentScriptInput[] {
+  const stories = ed.stories || [];
+  if (stories.length > 0 && stories.every((s) => Boolean(s.narration?.trim()))) {
+    const fullScript = (ed.narrationScript || '').trim();
+    const firstStoryNarration = stories[0].narration!.trim();
+    const lastStoryNarration = stories[stories.length - 1].narration!.trim();
+    const firstIdx = firstStoryNarration ? fullScript.indexOf(firstStoryNarration) : -1;
+    const lastIdx = lastStoryNarration ? fullScript.lastIndexOf(lastStoryNarration) : -1;
+
+    const daysText =
+      ed.nearestHoliday.daysAway === 0
+        ? `Today is ${ed.nearestHoliday.name}.`
+        : `${ed.nearestHoliday.name} is ${ed.nearestHoliday.daysAway} days away.`;
+
+    const introText =
+      firstIdx > 0
+        ? fullScript.slice(0, firstIdx).trim()
+        : `Welcome to Daybreak Tech for ${ed.dayLabel}. ${daysText}`;
+
+    const outroText =
+      lastIdx >= 0
+        ? fullScript.slice(lastIdx + lastStoryNarration.length).trim() ||
+          'Thanks for watching Daybreak Tech. We will see you tomorrow.'
+        : 'Thanks for watching Daybreak Tech. We will see you tomorrow.';
+
+    return [
+      { kind: 'intro', label: 'Daily Opening & Holiday', text: introText },
+      ...stories.map((story, idx) => ({
+        kind: 'story' as const,
+        storyIndex: idx,
+        label: `${story.category}: ${story.title}`,
+        text: story.narration!.trim(),
+      })),
+      { kind: 'outro', label: 'Daily Sign-Off & Holiday Reminder', text: outroText },
+    ];
+  }
+
+  return buildSegmentInputsFromLegacyEdition(ed);
+}
+
+const audioRecoveryInFlight = new Map<string, Promise<string | null>>();
+
+async function ensureEditionAudioFile(editionId: string): Promise<string | null> {
+  if (!/^[a-zA-Z0-9_-]+$/.test(editionId)) return null;
+  const existingPath = getMediaFilePath(`${editionId}.wav`);
+  if (existingPath) return existingPath;
+
+  const inflight = audioRecoveryInFlight.get(editionId);
+  if (inflight) return inflight;
+
+  const task = (async () => {
+    const state = readStudioState();
+    const edition = state.editions.find((e) => e.id === editionId);
+    if (!edition) return null;
+
+    const segmentInputs = buildSegmentInputsForEdition(edition);
+    const res = await synthesizeKokoroSegments(segmentInputs, edition.voiceName || 'Kore');
+    const baseAudioUrl = saveMediaBuffer(`${edition.id}.wav`, res.wavBuffer);
+    const recoveredPath = getMediaFilePath(`${edition.id}.wav`);
+
+    updateEdition(edition.id, (ed) => ({
+      ...ed,
+      audioUrl: `${baseAudioUrl}?v=${Date.now()}`,
+      audioDurationSec: res.audioDurationSec,
+      segments: res.timings,
+      voiceMode: 'kokoro',
+      ttsWarning: null,
+    }));
+
+    return recoveredPath;
+  })().finally(() => {
+    audioRecoveryInFlight.delete(editionId);
+  });
+
+  audioRecoveryInFlight.set(editionId, task);
+  return task;
+}
+
 async function runGenerationJob(options: {
   triggerSource: 'manual' | 'scheduled' | 'initial';
+  editionSlot?: EditionSlot;
   voiceMode?: VoiceMode;
   voiceName?: VoiceName;
   backdropTheme?: BackdropTheme;
@@ -129,6 +204,14 @@ async function runGenerationJob(options: {
       options.targetDateISO && /^\d{4}-\d{2}-\d{2}$/.test(options.targetDateISO)
         ? options.targetDateISO
         : nowInfo.dateISO;
+
+    const editionSlot: EditionSlot =
+      options.editionSlot === 'morning' || options.editionSlot === 'evening'
+        ? options.editionSlot
+        : nowInfo.timeHHMM >= (state.scheduleConfig.eveningTimeLocal || '17:00') ||
+            nowInfo.timeHHMM >= '16:00'
+          ? 'evening'
+          : 'morning';
 
     const dayLabel =
       dateISO === nowInfo.dateISO
@@ -158,6 +241,7 @@ async function runGenerationJob(options: {
     const briefing = await generateDailyTechBriefing({
       dateISO,
       dayLabel,
+      editionSlot,
       nearestHoliday,
       voiceMode,
       voiceName,
@@ -171,6 +255,7 @@ async function runGenerationJob(options: {
     const edition: DailyEdition = {
       id: editionId,
       dateISO,
+      editionSlot,
       dayLabel,
       nearestHoliday,
       holidayTieIn: briefing.holidayTieIn,
@@ -200,6 +285,11 @@ async function runGenerationJob(options: {
       mutateStudioState((st) => {
         st.lastError = null;
         st.lastScheduledRunDate = dateISO;
+        if (editionSlot === 'evening') {
+          st.lastScheduledEveningDate = dateISO;
+        } else {
+          st.lastScheduledMorningDate = dateISO;
+        }
       });
     }
 
@@ -216,7 +306,7 @@ async function runGenerationJob(options: {
 }
 
 async function startServer() {
-  // Ensure stale errors are cleared on startup and upgrade default browser mode to free Kokoro neural TTS
+  // Ensure stale errors are cleared on startup, upgrade default browser mode, and reconcile missing media files
   const bootState = mutateStudioState((st) => {
     if (
       st.lastError ||
@@ -228,39 +318,70 @@ async function startServer() {
         st.scheduleConfig.voiceMode = 'kokoro';
       }
     }
+
+    st.editions = st.editions.map((ed) => {
+      const videoName = ed.videoUrl ? ed.videoUrl.split('?')[0].split('/').pop() || '' : `${ed.id}.webm`;
+      const shortsName = ed.shortsVideoUrl
+        ? ed.shortsVideoUrl.split('?')[0].split('/').pop() || ''
+        : `${ed.id}-shorts.webm`;
+
+      const existingVideoPath = videoName ? getMediaFilePath(videoName) : null;
+      const existingShortsPath = shortsName ? getMediaFilePath(shortsName) : null;
+
+      const resolvedVideoUrl =
+        existingVideoPath && fs.statSync(existingVideoPath).size > 0
+          ? ed.videoUrl || `/api/media/${videoName}`
+          : null;
+      const resolvedShortsUrl =
+        existingShortsPath && fs.statSync(existingShortsPath).size > 0
+          ? ed.shortsVideoUrl || `/api/media/${shortsName}`
+          : null;
+
+      return {
+        ...ed,
+        videoUrl: resolvedVideoUrl,
+        shortsVideoUrl: resolvedShortsUrl,
+      };
+    });
   });
 
-  // Background zero-quota upgrade: if latest edition has Kokoro voice without exact segments, re-synthesize segmented WAV
+  // Background zero-quota check: restore missing WAV or upgrade legacy edition without exact segments
   const latestEdition = bootState.editions[0];
-  if (latestEdition && (!latestEdition.segments || latestEdition.segments.length === 0)) {
-    const segmentInputs = buildSegmentInputsFromLegacyEdition(latestEdition);
-    if (latestEdition.voiceMode === 'kokoro' || !latestEdition.audioUrl) {
-      synthesizeKokoroSegments(segmentInputs, latestEdition.voiceName || 'Kore')
-        .then((res) => {
-          const baseAudioUrl = saveMediaBuffer(`${latestEdition.id}.wav`, res.wavBuffer);
-          const audioUrl = `${baseAudioUrl}?v=${Date.now()}`;
-          updateEdition(latestEdition.id, (ed) => ({
-            ...ed,
-            audioUrl,
-            audioDurationSec: res.audioDurationSec,
-            segments: res.timings,
-            voiceMode: 'kokoro',
-            videoUrl: null,
-            shortsVideoUrl: null,
-          }));
-        })
-        .catch(() => {
-          // Fallback to proportional timings if Kokoro synthesis fails at boot
-          updateEdition(latestEdition.id, (ed) => ({
-            ...ed,
-            segments: computeProportionalTimings(segmentInputs, ed.audioDurationSec || 45),
-          }));
-        });
-    } else {
-      updateEdition(latestEdition.id, (ed) => ({
-        ...ed,
-        segments: computeProportionalTimings(segmentInputs, ed.audioDurationSec || 45),
-      }));
+  if (latestEdition) {
+    const audioName = latestEdition.audioUrl
+      ? latestEdition.audioUrl.split('?')[0].split('/').pop() || ''
+      : '';
+    const missingAudioFile = Boolean(latestEdition.audioUrl) && !getMediaFilePath(audioName);
+    const missingSegments = !latestEdition.segments || latestEdition.segments.length === 0;
+
+    if (missingAudioFile || missingSegments) {
+      if (latestEdition.voiceMode === 'kokoro' || !latestEdition.audioUrl || missingAudioFile) {
+        ensureEditionAudioFile(latestEdition.id)
+          .then((recoveredPath) => {
+            if (recoveredPath && missingSegments) {
+              updateEdition(latestEdition.id, (ed) => ({
+                ...ed,
+                videoUrl: null,
+                shortsVideoUrl: null,
+              }));
+            }
+          })
+          .catch(() => {
+            if (missingSegments) {
+              const segmentInputs = buildSegmentInputsForEdition(latestEdition);
+              updateEdition(latestEdition.id, (ed) => ({
+                ...ed,
+                segments: computeProportionalTimings(segmentInputs, ed.audioDurationSec || 45),
+              }));
+            }
+          });
+      } else {
+        const segmentInputs = buildSegmentInputsForEdition(latestEdition);
+        updateEdition(latestEdition.id, (ed) => ({
+          ...ed,
+          segments: computeProportionalTimings(segmentInputs, ed.audioDurationSec || 45),
+        }));
+      }
     }
   }
 
@@ -296,6 +417,11 @@ async function startServer() {
           ? body.dailyTimeLocal
           : current.dailyTimeLocal;
 
+      const eveningTimeLocal =
+        typeof body.eveningTimeLocal === 'string' && /^\d{2}:\d{2}$/.test(body.eveningTimeLocal)
+          ? body.eveningTimeLocal
+          : current.eveningTimeLocal || '20:00';
+
       let timezone = current.timezone;
       if (typeof body.timezone === 'string' && body.timezone.trim()) {
         try {
@@ -309,6 +435,11 @@ async function startServer() {
       state.scheduleConfig = {
         enabled: typeof body.enabled === 'boolean' ? body.enabled : current.enabled,
         dailyTimeLocal,
+        eveningEnabled:
+          typeof body.eveningEnabled === 'boolean'
+            ? body.eveningEnabled
+            : (current.eveningEnabled ?? true),
+        eveningTimeLocal,
         timezone,
         autoRenderVideo:
           typeof body.autoRenderVideo === 'boolean'
@@ -339,7 +470,8 @@ async function startServer() {
       state.lastError = null;
     });
 
-    lastScheduledAttemptDate = null;
+    lastAttemptMorningDate = null;
+    lastAttemptEveningDate = null;
     schedulerBackoffUntilMs = 0;
     res.json({ scheduleConfig: nextState.scheduleConfig });
   });
@@ -348,6 +480,7 @@ async function startServer() {
     try {
       const body = (req.body ?? {}) as {
         triggerSource?: 'manual' | 'scheduled' | 'initial';
+        editionSlot?: EditionSlot;
         voiceMode?: VoiceMode;
         voiceName?: VoiceName;
         backdropTheme?: BackdropTheme;
@@ -359,12 +492,14 @@ async function startServer() {
           : 'manual';
 
       if (triggerSource === 'manual') {
-        lastScheduledAttemptDate = null;
+        lastAttemptMorningDate = null;
+        lastAttemptEveningDate = null;
         schedulerBackoffUntilMs = 0;
       }
 
       const edition = await runGenerationJob({
         triggerSource,
+        editionSlot: body.editionSlot,
         voiceMode: body.voiceMode,
         voiceName: body.voiceName,
         backdropTheme: body.backdropTheme,
@@ -415,7 +550,7 @@ async function startServer() {
 
       const format = req.query.format === 'shorts' ? 'shorts' : 'landscape';
       const filename = format === 'shorts' ? `${rawId}-shorts.webm` : `${rawId}.webm`;
-      const savedUrl = saveMediaBuffer(filename, req.body);
+      const savedUrl = `${saveMediaBuffer(filename, req.body)}?v=${Date.now()}`;
 
       const updated = updateEdition(rawId, (ed) => ({
         ...ed,
@@ -435,8 +570,33 @@ async function startServer() {
     }
   );
 
-  app.get('/api/media/:filename', (req, res) => {
-    const filePath = getMediaFilePath(req.params.filename);
+  app.post('/api/editions/:id/ensure-audio', async (req, res) => {
+    const rawId = req.params.id;
+    if (!/^[a-zA-Z0-9_-]+$/.test(rawId)) {
+      res.status(400).json({ error: 'Invalid edition id' });
+      return;
+    }
+    try {
+      const recovered = await ensureEditionAudioFile(rawId);
+      if (!recovered) {
+        res.status(404).json({ error: 'Edition not found' });
+        return;
+      }
+      const state = readStudioState();
+      const edition = state.editions.find((e) => e.id === rawId) ?? null;
+      res.json({ audioUrl: edition?.audioUrl || `/api/media/${rawId}.wav`, edition });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to recover narration audio.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.get('/api/media/:filename', async (req, res) => {
+    let filePath = getMediaFilePath(req.params.filename);
+    if (!filePath && req.params.filename.endsWith('.wav')) {
+      const editionId = req.params.filename.slice(0, -4);
+      filePath = await ensureEditionAudioFile(editionId).catch(() => null);
+    }
     if (!filePath) {
       res.status(404).json({ error: 'Media file not found' });
       return;
@@ -461,19 +621,51 @@ async function startServer() {
       res.writeHead(206, {
         'Content-Range': `bytes ${start}-${end}/${stat.size}`,
         'Accept-Ranges': 'bytes',
+        'Cache-Control': 'no-cache',
         'Content-Length': end - start + 1,
         'Content-Type': contentType,
       });
-      fs.createReadStream(filePath, { start, end }).pipe(res);
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      const rangeStream = fs.createReadStream(filePath, { start, end });
+      rangeStream.on('error', () => {
+        if (!res.headersSent) {
+          res.status(500).end();
+        } else {
+          res.destroy();
+        }
+      });
+      res.on('close', () => {
+        rangeStream.destroy();
+      });
+      rangeStream.pipe(res);
       return;
     }
 
     res.writeHead(200, {
       'Accept-Ranges': 'bytes',
+      'Cache-Control': 'no-cache',
       'Content-Length': stat.size,
       'Content-Type': contentType,
     });
-    fs.createReadStream(filePath).pipe(res);
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    const fullStream = fs.createReadStream(filePath);
+    fullStream.on('error', () => {
+      if (!res.headersSent) {
+        res.status(500).end();
+      } else {
+        res.destroy();
+      }
+    });
+    res.on('close', () => {
+      fullStream.destroy();
+    });
+    fullStream.pipe(res);
   });
 
   app.post('/api/editions/:id/youtube-record', express.json(), (req, res) => {
@@ -790,150 +982,15 @@ async function startServer() {
     }
   });
 
-  function escapeHtml(raw: string): string {
-    return raw
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#39;');
-  }
-
-  async function renderAndPersistServerVideos(editionId: string): Promise<DailyEdition> {
-    const currentState = readStudioState();
-    const target = currentState.editions.find((e) => e.id === editionId);
-    if (!target) {
-      throw new Error('This broadcast edition is no longer in the studio archive.');
-    }
-    const { videoUrl, shortsVideoUrl } = await renderBothFormatsOnServer(target);
-    const updated = updateEdition(editionId, (ed) => ({
-      ...ed,
-      videoUrl,
-      shortsVideoUrl,
-    }));
-    if (!updated) {
-      throw new Error('This broadcast edition is no longer in the studio archive.');
-    }
-    return updated;
-  }
-
-  async function runDailyAutomationPipeline(options: { force?: boolean } = {}) {
-    const warnings: string[] = [];
-    const stateBefore = readStudioState();
-    const cfg = stateBefore.scheduleConfig;
-    const tz = cfg.timezone || 'America/Los_Angeles';
-    const nowInfo = formatDateISOInTimezone(new Date(), tz);
-    const todayISO = nowInfo.dateISO;
-
-    let edition = stateBefore.editions.find((e) => e.dateISO === todayISO) || null;
-    let generatedNew = false;
-
-    if (!edition || options.force) {
-      edition = await runGenerationJob({
-        triggerSource: 'scheduled',
-        targetDateISO: todayISO,
-      });
-      generatedNew = true;
-    }
-
-    let renderedOnServer = false;
-    if (cfg.autoRenderVideo && (!edition.videoUrl || !edition.shortsVideoUrl || options.force)) {
-      if (isServerRendererAvailable()) {
-        try {
-          edition = await renderAndPersistServerVideos(edition.id);
-          renderedOnServer = true;
-        } catch (err) {
-          warnings.push(
-            err instanceof Error ? `Server render skipped: ${err.message}` : 'Server render failed.'
-          );
-        }
-      } else {
-        warnings.push('Server-side FFmpeg renderer unavailable; video remains pending.');
-      }
-    }
-
-    const uploadedFormats: string[] = [];
-    const oauthMeta = getStoredOAuthMeta();
-    if (cfg.autoUploadToYouTube) {
-      if (!oauthMeta.connected) {
-        warnings.push('Auto-upload skipped: Persistent Offline YouTube access is not connected.');
-      } else {
-        if (edition.videoUrl && !edition.youtubeUpload) {
-          const filePath = getMediaFilePath(`${edition.id}.webm`);
-          if (filePath) {
-            try {
-              const record = await uploadEditionFileWithPersistentOAuth({
-                edition,
-                videoFilePath: filePath,
-                format: 'landscape',
-                privacyStatus: cfg.defaultPrivacy,
-              });
-              edition =
-                updateEdition(edition.id, (ed) => ({ ...ed, youtubeUpload: record })) || edition;
-              uploadedFormats.push('16:9');
-            } catch (err) {
-              warnings.push(
-                err instanceof Error ? `16:9 upload failed: ${err.message}` : '16:9 upload failed.'
-              );
-            }
-          }
-        }
-        if (edition.shortsVideoUrl && !edition.shortsYoutubeUpload) {
-          const shortsPath = getMediaFilePath(`${edition.id}-shorts.webm`);
-          if (shortsPath) {
-            try {
-              const record = await uploadEditionFileWithPersistentOAuth({
-                edition,
-                videoFilePath: shortsPath,
-                format: 'shorts',
-                privacyStatus: cfg.defaultPrivacy,
-              });
-              edition =
-                updateEdition(edition.id, (ed) => ({ ...ed, shortsYoutubeUpload: record })) ||
-                edition;
-              uploadedFormats.push('Shorts');
-            } catch (err) {
-              warnings.push(
-                err instanceof Error
-                  ? `Shorts upload failed: ${err.message}`
-                  : 'Shorts upload failed.'
-              );
-            }
-          }
-        }
-      }
-    }
-
-    mutateStudioState((st) => {
-      st.lastScheduledRunDate = todayISO;
-      st.lastError = warnings.length > 0 && uploadedFormats.length === 0 && !generatedNew ? warnings[0] : null;
-    });
-
-    return {
-      ok: true,
-      dateISO: todayISO,
-      editionId: edition.id,
-      generatedNew,
-      renderedOnServer,
-      uploadedFormats,
-      warnings,
-      edition,
-    };
-  }
-
-  // Persistent Offline OAuth & Server-side Automation Endpoints
+  // Persistent Offline YouTube OAuth Endpoints
   app.get('/api/youtube/oauth/status', (_req, res) => {
-    const creds = getGoogleOAuthCredentials();
     const meta = getStoredOAuthMeta();
     res.json({
-      oauthConfigured: Boolean(creds),
+      oauthConfigured: Boolean(getGoogleOAuthCredentials()),
       connected: meta.connected,
       channel: meta.channel,
       connectedAt: meta.connectedAt,
       callbackUrl: getOAuthCallbackUrl(),
-      cronConfigured: isCronConfigured(),
-      cronEndpointUrl: getCronEndpointUrl(),
-      ffmpegAvailable: isServerRendererAvailable(),
       lastRefreshError: meta.lastRefreshError,
     });
   });
@@ -943,78 +1000,101 @@ async function startServer() {
       const url = buildGoogleOfflineAuthUrl();
       res.json({ url });
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'OAuth is not configured.';
+      const message = err instanceof Error ? err.message : 'OAuth URL generation failed.';
       res.status(400).json({ error: message });
     }
   });
 
-  const handleOAuthCallback = async (req: express.Request, res: express.Response) => {
-    const errParam = typeof req.query.error === 'string' ? req.query.error : '';
-    const code = typeof req.query.code === 'string' ? req.query.code : '';
-    const state = typeof req.query.state === 'string' ? req.query.state : '';
+  app.get('/api/youtube/oauth/callback', async (req, res) => {
+    const escapeHtml = (input: string) =>
+      input
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
 
-    const sendPopupResponse = (success: boolean, message: string) => {
-      const safeMsg = escapeHtml(message);
-      const eventType = success ? 'YOUTUBE_OFFLINE_OAUTH_SUCCESS' : 'YOUTUBE_OFFLINE_OAUTH_ERROR';
-      res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      res.status(success ? 200 : 400).send(`<!doctype html>
-<html>
-  <head><title>Daybreak Tech · YouTube Authorization</title></head>
-  <body style="font-family:system-ui,sans-serif;background:#0b0f17;color:#f8fafc;padding:24px;text-align:center;">
-    <p>${safeMsg}</p>
+    const renderPopupPage = (ok: boolean, message: string) => {
+      const payload = JSON.stringify({
+        type: ok ? 'YOUTUBE_OFFLINE_OAUTH_SUCCESS' : 'YOUTUBE_OFFLINE_OAUTH_ERROR',
+        message,
+      }).replace(/</g, '\\u003c');
+      return `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>YouTube Authorization</title>
+    <style>
+      body { font-family: system-ui, sans-serif; background: #0b0f17; color: #f1f5f9; display: grid; place-items: center; min-height: 100vh; margin: 0; padding: 24px; text-align: center; }
+      .card { max-width: 420px; border: 1px solid #1e293b; background: #121824; border-radius: 12px; padding: 24px; }
+      h1 { font-size: 18px; margin: 0 0 8px; }
+      p { font-size: 14px; color: #94a3b8; margin: 0; line-height: 1.5; }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <h1>${ok ? 'YouTube Offline Access Connected' : 'Authorization Failed'}</h1>
+      <p>${escapeHtml(message)}</p>
+    </div>
     <script>
-      (function() {
-        var payload = { type: ${JSON.stringify(eventType)}, message: ${JSON.stringify(message)} };
+      try {
         if (window.opener) {
-          window.opener.postMessage(payload, '*');
-          setTimeout(function() { window.close(); }, 350);
-        } else {
-          setTimeout(function() { window.location.href = '/'; }, 1200);
+          window.opener.postMessage(${payload}, window.location.origin);
         }
-      })();
+      } catch (e) {}
+      setTimeout(function () { window.close(); }, ${ok ? 900 : 2800});
     </script>
   </body>
-</html>`);
+</html>`;
     };
 
-    if (errParam) {
-      sendPopupResponse(false, `Google authorization cancelled or denied: ${errParam}`);
+    const oauthErr = typeof req.query.error === 'string' ? req.query.error : '';
+    if (oauthErr) {
+      res.status(400).send(renderPopupPage(false, `Google authorization error: ${oauthErr}`));
       return;
     }
-    if (!code || !state || !verifySignedOAuthState(state)) {
-      sendPopupResponse(false, 'Invalid or expired OAuth state. Please try connecting again.');
+
+    const stateParam = typeof req.query.state === 'string' ? req.query.state : '';
+    if (!verifySignedOAuthState(stateParam)) {
+      res.status(400).send(renderPopupPage(false, 'Invalid or expired OAuth state parameter.'));
+      return;
+    }
+
+    const code = typeof req.query.code === 'string' ? req.query.code : '';
+    if (!code) {
+      res.status(400).send(renderPopupPage(false, 'Missing authorization code from Google.'));
       return;
     }
 
     try {
       const channel = await exchangeCodeAndSaveRefreshToken(code);
-      sendPopupResponse(
-        true,
-        channel
-          ? `Connected persistent offline access for ${channel.title}. Returning to studio...`
-          : 'Connected persistent offline access. Returning to studio...'
+      res.send(
+        renderPopupPage(
+          true,
+          channel
+            ? `Connected ${channel.title}. You may close this window.`
+            : 'Connected persistent offline YouTube access. You may close this window.'
+        )
       );
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Failed to store OAuth refresh token.';
-      sendPopupResponse(false, message);
-    }
-  };
-
-  app.get(['/api/youtube/oauth/callback', '/api/youtube/oauth/callback/'], handleOAuthCallback);
-
-  app.post('/api/youtube/oauth/refresh-channel', async (_req, res) => {
-    try {
-      const channel = await refreshStoredChannelInfo();
-      res.json({ channel });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Could not refresh YouTube token.';
-      res.status(401).json({ error: message });
+      const msg = err instanceof Error ? err.message : 'OAuth token exchange failed.';
+      res.status(500).send(renderPopupPage(false, msg));
     }
   });
 
   app.post('/api/youtube/oauth/disconnect', (_req, res) => {
     clearStoredRefreshToken();
     res.json({ ok: true });
+  });
+
+  app.post('/api/youtube/oauth/refresh-channel', async (_req, res) => {
+    try {
+      const channel = await refreshStoredChannelInfo();
+      res.json({ channel });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to refresh YouTube channel.';
+      res.status(400).json({ error: message });
+    }
   });
 
   app.post('/api/youtube/upload-persistent', express.json(), async (req, res) => {
@@ -1042,9 +1122,9 @@ async function startServer() {
       return;
     }
 
-    const targetFilename = format === 'shorts' ? `${edition.id}-shorts.webm` : `${edition.id}.webm`;
-    const videoPath = getMediaFilePath(targetFilename);
-    if (!videoPath) {
+    const filename = format === 'shorts' ? `${edition.id}-shorts.webm` : `${edition.id}.webm`;
+    const videoFilePath = getMediaFilePath(filename);
+    if (!videoFilePath) {
       res.status(400).json({
         error: `The ${format} video file has not been rendered yet. Render the video first before uploading.`,
       });
@@ -1057,9 +1137,9 @@ async function startServer() {
         : state.scheduleConfig.defaultPrivacy;
 
     try {
-      const uploadRecord = await uploadEditionFileWithPersistentOAuth({
+      const record = await uploadEditionFileWithPersistentOAuth({
         edition,
-        videoFilePath: videoPath,
+        videoFilePath,
         format,
         privacyStatus,
         titleOverride: body.title,
@@ -1069,133 +1149,138 @@ async function startServer() {
       const updated = updateEdition(edition.id, (ed) => ({
         ...ed,
         ...(format === 'shorts'
-          ? { shortsYoutubeUpload: uploadRecord }
-          : { youtubeUpload: uploadRecord }),
+          ? { shortsYoutubeUpload: record }
+          : { youtubeUpload: record }),
       }));
 
-      res.json({ upload: uploadRecord, edition: updated, format });
+      res.json({ upload: record, edition: updated, format });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Persistent YouTube upload failed.';
-      res.status(502).json({ error: message });
-    }
-  });
-
-  app.post('/api/editions/:id/render-server', async (req, res) => {
-    const rawId = req.params.id;
-    if (!/^[a-zA-Z0-9_-]+$/.test(rawId)) {
-      res.status(400).json({ error: 'Invalid edition id' });
-      return;
-    }
-
-    const state = readStudioState();
-    const target = state.editions.find((e) => e.id === rawId);
-    if (!target) {
-      res.status(404).json({
-        error:
-          'This broadcast edition is no longer in the studio archive (the server may have refreshed). Syncing to the latest edition.',
-        code: 'EDITION_NOT_FOUND',
-        latestEditionId: state.editions[0]?.id ?? null,
-      });
-      return;
-    }
-
-    if (!isServerRendererAvailable()) {
-      res.status(503).json({
-        error: 'Server-side FFmpeg renderer is unavailable in this environment.',
-      });
-      return;
-    }
-
-    try {
-      const updated = await renderAndPersistServerVideos(rawId);
-      res.json({ edition: updated });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Server rendering failed.';
       res.status(500).json({ error: message });
     }
   });
 
-  app.post('/api/cron/daily', express.json(), async (req, res) => {
-    if (!isCronConfigured()) {
-      res.status(503).json({
-        error:
-          'CRON_SECRET is not configured on the server. Add CRON_SECRET in Settings -> Secrets to enable external cron triggers.',
-      });
-      return;
-    }
-
-    const xCron = typeof req.headers['x-cron-secret'] === 'string' ? req.headers['x-cron-secret'] : '';
-    const authHeader =
-      typeof req.headers.authorization === 'string' && req.headers.authorization.startsWith('Bearer ')
-        ? req.headers.authorization.slice('Bearer '.length)
-        : '';
-
-    const suppliedSecret = xCron || authHeader;
-    if (!verifyCronSecretHeader(suppliedSecret)) {
-      res.status(401).json({ error: 'Unauthorized: invalid or missing cron secret.' });
-      return;
-    }
-
-    if (generationInProgress) {
-      res.status(409).json({ error: 'A daily broadcast run is already in progress.' });
-      return;
-    }
-
-    const force = req.query.force === 'true' || Boolean((req.body as { force?: boolean } | undefined)?.force);
-
-    try {
-      const result = await runDailyAutomationPipeline({ force });
-      res.json(result);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Cron automation run failed.';
-      res.status(500).json({ error: message });
-    }
+  // Ensure unknown /api/* routes return JSON 404 instead of falling through to the SPA HTML fallback
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found' });
   });
 
-  // Daily automated scheduler loop (checks every 60s with failure backoff)
-  setInterval(() => {
+  // Twice-daily automated scheduler loop (morning & night editions, checks every 60s with failure backoff)
+  const schedulerTimer = setInterval(() => {
     if (generationInProgress) return;
     if (Date.now() < schedulerBackoffUntilMs) return;
 
     const state = readStudioState();
     const cfg = state.scheduleConfig;
-    if (!cfg.enabled) return;
 
+    const activeSlots: Array<{ slot: EditionSlot; time: string }> = [];
+    if (cfg.enabled && cfg.dailyTimeLocal) {
+      activeSlots.push({ slot: 'morning', time: cfg.dailyTimeLocal });
+    }
+    if ((cfg.eveningEnabled ?? true) && cfg.eveningTimeLocal) {
+      activeSlots.push({ slot: 'evening', time: cfg.eveningTimeLocal });
+    }
+    if (activeSlots.length === 0) return;
+
+    activeSlots.sort((a, b) => a.time.localeCompare(b.time));
     const nowInfo = formatDateISOInTimezone(new Date(), cfg.timezone || 'America/Los_Angeles');
-    const alreadyRanToday =
-      state.lastScheduledRunDate === nowInfo.dateISO ||
-      lastScheduledAttemptDate === nowInfo.dateISO ||
-      state.editions.some((e) => e.dateISO === nowInfo.dateISO);
+    const dueSlots = activeSlots.filter((s) => nowInfo.timeHHMM >= s.time);
+    const activeDueSlot = dueSlots[dueSlots.length - 1];
+    if (!activeDueSlot) return;
 
-    if (!alreadyRanToday && nowInfo.timeHHMM >= cfg.dailyTimeLocal) {
-      lastScheduledAttemptDate = nowInfo.dateISO;
-      runDailyAutomationPipeline({ force: false }).catch((err) => {
+    const slot = activeDueSlot.slot;
+    const alreadyRanSlotToday =
+      slot === 'evening'
+        ? state.lastScheduledEveningDate === nowInfo.dateISO ||
+          lastAttemptEveningDate === nowInfo.dateISO ||
+          state.editions.some(
+            (e) => e.dateISO === nowInfo.dateISO && e.editionSlot === 'evening'
+          )
+        : state.lastScheduledMorningDate === nowInfo.dateISO ||
+          lastAttemptMorningDate === nowInfo.dateISO ||
+          state.editions.some(
+            (e) => e.dateISO === nowInfo.dateISO && (e.editionSlot ?? 'morning') === 'morning'
+          );
+
+    if (!alreadyRanSlotToday) {
+      if (slot === 'evening') {
+        lastAttemptEveningDate = nowInfo.dateISO;
+      } else {
+        lastAttemptMorningDate = nowInfo.dateISO;
+      }
+      runGenerationJob({ triggerSource: 'scheduled', editionSlot: slot }).catch((err) => {
         const msg = err instanceof Error ? err.message : String(err);
         schedulerBackoffUntilMs = Date.now() + 60 * 60 * 1000;
-        console.warn('Scheduled daily broadcast paused after error:', msg);
+        console.warn(`Scheduled ${slot} broadcast paused after error:`, msg);
       });
     }
   }, 60_000);
 
+  const httpServer = http.createServer(app);
+  let viteServer: { close: () => Promise<void> } | null = null;
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: hmrDisabled ? false : { server: httpServer },
+        ws: hmrDisabled ? (false as const) : undefined,
+      },
       appType: 'spa',
     });
+    viteServer = vite;
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
+    const envDist = (process.env.DAYBREAK_DIST_DIR || '').trim();
+    const cwdDist = path.resolve(process.cwd(), 'dist');
+    const modDist = path.resolve(import.meta.dirname ?? process.cwd(), 'dist');
+    const distDir = envDist ? path.resolve(envDist) : fs.existsSync(cwdDist) ? cwdDist : modDist;
     app.use(express.static(distDir));
-    app.get('/{*path}', (_req, res) => {
+    app.get('*', (_req, res) => {
       res.sendFile(path.resolve(distDir, 'index.html'));
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Daybreak Tech studio running on http://0.0.0.0:${PORT}`);
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    clearInterval(schedulerTimer);
+    const finish = () => process.exit(0);
+    const forceTimer = setTimeout(() => process.exit(0), 2000);
+    forceTimer.unref();
+
+    httpServer.close(() => {
+      if (viteServer) {
+        viteServer.close().finally(finish);
+      } else {
+        finish();
+      }
+    });
+    void signal;
+  };
+
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+  process.once('SIGINT', () => shutdown('SIGINT'));
+
+  httpServer.on('error', (err) => {
+    console.error('HTTP server error:', err);
+    process.exit(1);
+  });
+
+  await new Promise<void>((resolve) => {
+    httpServer.listen(PORT, '0.0.0.0', () => {
+      console.log(`Daybreak Tech studio running on http://0.0.0.0:${PORT}`);
+      resolve();
+    });
   });
 }
+
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled promise rejection:', reason);
+});
 
 startServer().catch((err) => {
   console.error('Failed to start server:', err);

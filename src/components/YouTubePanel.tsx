@@ -117,7 +117,7 @@ export function YouTubePanel({
 
           {!persistentStatus?.oauthConfigured && (
             <p className="text-[11px] leading-relaxed text-slate-400">
-              For hands-off cron uploads without an open tab, configure{' '}
+              For persistent offline YouTube uploads across restarts, configure{' '}
               <code className="text-slate-300">GOOGLE_CLIENT_ID</code> and{' '}
               <code className="text-slate-300">GOOGLE_CLIENT_SECRET</code> in the Schedule tab guide.
             </p>
@@ -170,7 +170,7 @@ export function YouTubePanel({
           {isPersistent ? (
             <div className="flex items-center gap-2 rounded-lg border border-emerald-800/60 bg-emerald-950/25 px-3 py-2 text-xs text-emerald-300">
               <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-              <span>Persistent refresh token active for hands-off cron uploads.</span>
+              <span>Persistent refresh token active for automatic YouTube uploads.</span>
             </div>
           ) : persistentStatus?.oauthConfigured ? (
             <button

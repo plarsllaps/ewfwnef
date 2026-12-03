@@ -8,6 +8,8 @@ export type BackdropTheme = 'studio' | 'silicon' | 'holiday';
 
 export type PrivacyStatus = 'private' | 'unlisted' | 'public';
 
+export type EditionSlot = 'morning' | 'evening';
+
 export interface NearestHoliday {
   name: string;
   dateISO: string;
@@ -49,6 +51,7 @@ export interface YouTubeUploadRecord {
 export interface DailyEdition {
   id: string;
   dateISO: string;
+  editionSlot?: EditionSlot;
   dayLabel: string;
   nearestHoliday: NearestHoliday;
   holidayTieIn: string;
@@ -76,6 +79,8 @@ export interface DailyEdition {
 export interface ScheduleConfig {
   enabled: boolean;
   dailyTimeLocal: string;
+  eveningEnabled: boolean;
+  eveningTimeLocal: string;
   timezone: string;
   autoRenderVideo: boolean;
   autoUploadToYouTube: boolean;
@@ -89,6 +94,8 @@ export interface StudioState {
   scheduleConfig: ScheduleConfig;
   editions: DailyEdition[];
   lastScheduledRunDate: string | null;
+  lastScheduledMorningDate?: string | null;
+  lastScheduledEveningDate?: string | null;
   lastError: string | null;
 }
 
@@ -106,9 +113,6 @@ export interface PersistentYouTubeStatus {
   channel: PersistentYouTubeChannel | null;
   connectedAt: string | null;
   callbackUrl: string;
-  cronConfigured: boolean;
-  cronEndpointUrl: string;
-  ffmpegAvailable: boolean;
   lastRefreshError: string | null;
 }
 

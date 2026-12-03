@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Calendar, Clock, ExternalLink, Film, RefreshCw } from 'lucide-react';
+import { Calendar, ExternalLink, Film, RefreshCw } from 'lucide-react';
 import { BroadcastPlayer } from './components/BroadcastPlayer';
+import { ScheduleCountdown } from './components/ScheduleCountdown';
 import { ScheduleSettings } from './components/ScheduleSettings';
 import { StoriesBreakdown } from './components/StoriesBreakdown';
 import { YouTubeConfirmModal } from './components/YouTubeConfirmModal';
@@ -18,6 +19,7 @@ import { renderEditionToWebm } from './lib/videoRenderer';
 import type {
   DailyEdition,
   NearestHoliday,
+  PersistentYouTubeStatus,
   PrivacyStatus,
   ScheduleConfig,
   StudioState,
@@ -58,6 +60,8 @@ export default function App() {
   const [ytChannel, setYtChannel] = useState<YouTubeChannelInfo | null>(null);
   const [isSigningIn, setIsSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [persistentStatus, setPersistentStatus] = useState<PersistentYouTubeStatus | null>(null);
+  const [isConnectingPersistent, setIsConnectingPersistent] = useState(false);
   const [showYouTubeModal, setShowYouTubeModal] = useState(false);
   const [isUploadingYouTube, setIsUploadingYouTube] = useState(false);
   const [uploadStatusText, setUploadStatusText] = useState<string | null>(null);
@@ -66,6 +70,16 @@ export default function App() {
   const initialAutoTriggeredRef = useRef(false);
   const autoRenderedIdsRef = useRef(new Set<string>());
   const renderInFlightRef = useRef(false);
+
+  const refreshPersistentStatus = useCallback(async () => {
+    const res = await fetch('/api/youtube/oauth/status');
+    if (!res.ok) return null;
+    const ct = res.headers.get('content-type') || '';
+    if (!ct.includes('application/json')) return null;
+    const data = (await res.json()) as PersistentYouTubeStatus;
+    setPersistentStatus(data);
+    return data;
+  }, []);
 
   const refreshStudioState = useCallback(async () => {
     const res = await fetch('/api/studio/state');
@@ -140,29 +154,57 @@ export default function App() {
       };
 
       try {
+        const usePersistentOAuth = Boolean(persistentStatus?.connected);
         const token = ytToken || getAccessToken();
-        if (!token) {
+
+        if (!usePersistentOAuth && !token) {
           throw new Error(
-            'Your Google authorization token is missing or expired. Reconnect your Google account and try again.'
+            'Your Google authorization token is missing or expired. Reconnect your Google account (or Persistent Offline Access) and try again.'
           );
         }
+
+        const uploadViaPersistentServer = async (format: 'landscape' | 'shorts', title: string) => {
+          const res = await fetch('/api/youtube/upload-persistent', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              editionId: params.edition.id,
+              format,
+              title,
+              description: params.description,
+              privacyStatus: params.privacyStatus,
+            }),
+          });
+          const data = (await res.json().catch(() => ({}))) as {
+            edition?: DailyEdition;
+            error?: string;
+          };
+          if (!res.ok || !data.edition) {
+            throw new Error(data.error || `Persistent ${format} upload failed.`);
+          }
+          return data.edition;
+        };
 
         if (params.uploadLandscape) {
           if (!params.edition.videoUrl) {
             throw new Error('Landscape 16:9 video has not been rendered yet.');
           }
           setUploadStatusText('Uploading 16:9 landscape video to YouTube...');
-          const record = await uploadVideoDirectToYouTube({
-            token,
-            videoUrl: params.edition.videoUrl,
-            format: 'landscape',
-            title: params.landscapeTitle,
-            description: params.description,
-            tags: params.edition.tags,
-            privacyStatus: params.privacyStatus,
-            channelTitle: ytChannel?.title,
-          });
-          latestEdition = await persistUploadRecord(params.edition.id, 'landscape', record);
+          if (usePersistentOAuth) {
+            latestEdition = await uploadViaPersistentServer('landscape', params.landscapeTitle);
+          } else {
+            const record = await uploadVideoDirectToYouTube({
+              token: token!,
+              videoUrl: params.edition.videoUrl,
+              format: 'landscape',
+              title: params.landscapeTitle,
+              description: params.description,
+              tags: params.edition.tags,
+              privacyStatus: params.privacyStatus,
+              channelTitle: ytChannel?.title,
+            });
+            latestEdition = await persistUploadRecord(params.edition.id, 'landscape', record);
+          }
           uploadedFormats.push('16:9');
           setStudioState((prev) =>
             prev
@@ -181,17 +223,21 @@ export default function App() {
             throw new Error('YouTube Shorts 9:16 video has not been rendered yet.');
           }
           setUploadStatusText('Uploading 9:16 YouTube Shorts video...');
-          const record = await uploadVideoDirectToYouTube({
-            token,
-            videoUrl: params.edition.shortsVideoUrl,
-            format: 'shorts',
-            title: params.shortsTitle,
-            description: params.description,
-            tags: params.edition.tags,
-            privacyStatus: params.privacyStatus,
-            channelTitle: ytChannel?.title,
-          });
-          latestEdition = await persistUploadRecord(params.edition.id, 'shorts', record);
+          if (usePersistentOAuth) {
+            latestEdition = await uploadViaPersistentServer('shorts', params.shortsTitle);
+          } else {
+            const record = await uploadVideoDirectToYouTube({
+              token: token!,
+              videoUrl: params.edition.shortsVideoUrl,
+              format: 'shorts',
+              title: params.shortsTitle,
+              description: params.description,
+              tags: params.edition.tags,
+              privacyStatus: params.privacyStatus,
+              channelTitle: ytChannel?.title,
+            });
+            latestEdition = await persistUploadRecord(params.edition.id, 'shorts', record);
+          }
           uploadedFormats.push('Shorts 9:16');
           setStudioState((prev) =>
             prev
@@ -208,7 +254,7 @@ export default function App() {
         setShowYouTubeModal(false);
         setUploadError(null);
         setStatusNotice(
-          `Uploaded ${uploadedFormats.join(' & ')} to YouTube (${params.privacyStatus}).`
+          `Uploaded ${uploadedFormats.join(' & ')} to YouTube (${params.privacyStatus}) with AI disclosure.`
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'YouTube upload failed.';
@@ -219,7 +265,7 @@ export default function App() {
         setUploadStatusText(null);
       }
     },
-    [ytToken, ytChannel]
+    [ytToken, ytChannel, persistentStatus?.connected]
   );
 
   const renderAndPersistBoth = useCallback(
@@ -333,7 +379,7 @@ export default function App() {
         if (
           allowAutoUpload &&
           studioState?.scheduleConfig.autoUploadToYouTube &&
-          (ytToken || getAccessToken()) &&
+          (Boolean(persistentStatus?.connected) || Boolean(ytToken || getAccessToken())) &&
           (!updatedEdition.youtubeUpload || !updatedEdition.shortsYoutubeUpload)
         ) {
           await uploadBothToYouTube({
@@ -348,14 +394,26 @@ export default function App() {
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Video rendering failed.';
-        setErrorBanner(msg);
+        if (msg.startsWith('AUTOPLAY_BLOCKED:')) {
+          setStatusNotice(
+            'Edition ready — click Render 16:9 + Shorts to start video encoding in your browser.'
+          );
+        } else {
+          setErrorBanner(msg);
+        }
       } finally {
         renderInFlightRef.current = false;
         setIsRenderingVideo(false);
         setRenderStageLabel(null);
       }
     },
-    [studioState?.scheduleConfig, ytToken, uploadBothToYouTube, refreshStudioState]
+    [
+      studioState?.scheduleConfig,
+      ytToken,
+      persistentStatus?.connected,
+      uploadBothToYouTube,
+      refreshStudioState,
+    ]
   );
 
   const handleGenerateEdition = useCallback(
@@ -413,6 +471,52 @@ export default function App() {
     );
     return () => unsub();
   }, []);
+
+  // Fetch server-side persistent OAuth readiness + listen for popup callback
+  useEffect(() => {
+    refreshPersistentStatus().catch(() => {});
+
+    const handlePopupMessage = (event: MessageEvent) => {
+      const origin = event.origin;
+      let host = '';
+      try {
+        host = new URL(origin).hostname;
+      } catch {
+        return;
+      }
+      if (
+        origin !== window.location.origin &&
+        !host.endsWith('.run.app') &&
+        host !== 'localhost' &&
+        host !== '127.0.0.1'
+      ) {
+        return;
+      }
+      if (event.data?.type === 'YOUTUBE_OFFLINE_OAUTH_SUCCESS') {
+        setIsConnectingPersistent(false);
+        setAuthError(null);
+        setUploadError(null);
+        refreshPersistentStatus()
+          .then(() => {
+            setStatusNotice('Connected persistent offline YouTube access for hands-off uploads.');
+          })
+          .catch(() => {});
+      } else if (event.data?.type === 'YOUTUBE_OFFLINE_OAUTH_ERROR') {
+        setIsConnectingPersistent(false);
+        const msg =
+          typeof event.data?.message === 'string'
+            ? event.data.message
+            : 'Persistent YouTube authorization failed.';
+        setAuthError(msg);
+        if (showYouTubeModal) {
+          setUploadError(msg);
+        }
+      }
+    };
+
+    window.addEventListener('message', handlePopupMessage);
+    return () => window.removeEventListener('message', handlePopupMessage);
+  }, [refreshPersistentStatus, showYouTubeModal]);
 
   // Load initial studio state and auto-generate today's edition if missing and no prior error recorded
   useEffect(() => {
@@ -519,6 +623,76 @@ export default function App() {
     }
   };
 
+  const popupPollRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (popupPollRef.current !== null) {
+        window.clearInterval(popupPollRef.current);
+      }
+    };
+  }, []);
+
+  const handleConnectPersistent = async () => {
+    setIsConnectingPersistent(true);
+    setAuthError(null);
+    setUploadError(null);
+    if (popupPollRef.current !== null) {
+      window.clearInterval(popupPollRef.current);
+      popupPollRef.current = null;
+    }
+    try {
+      const res = await fetch('/api/youtube/oauth/url');
+      const data = (await res.json().catch(() => ({}))) as { url?: string; error?: string };
+      if (!res.ok || !data.url) {
+        throw new Error(data.error || 'Could not start offline YouTube authorization.');
+      }
+      const popup = window.open(data.url, 'yt_offline_oauth', 'width=600,height=720');
+      if (!popup) {
+        throw new Error(
+          'Browser blocked the Google sign-in popup. Allow popups for this site and try again.'
+        );
+      }
+      popupPollRef.current = window.setInterval(() => {
+        if (popup.closed) {
+          if (popupPollRef.current !== null) {
+            window.clearInterval(popupPollRef.current);
+            popupPollRef.current = null;
+          }
+          setIsConnectingPersistent(false);
+        }
+      }, 500);
+    } catch (err) {
+      setIsConnectingPersistent(false);
+      const msg =
+        err instanceof Error ? err.message : 'Offline YouTube authorization could not start.';
+      setAuthError(msg);
+      if (showYouTubeModal) {
+        setUploadError(msg);
+      }
+    }
+  };
+
+  const handleDisconnectPersistent = async () => {
+    await fetch('/api/youtube/oauth/disconnect', { method: 'POST' }).catch(() => {});
+    await refreshPersistentStatus().catch(() => {});
+    setStatusNotice('Disconnected persistent offline YouTube refresh token.');
+  };
+
+  const handleRefreshPersistent = async () => {
+    setAuthError(null);
+    try {
+      const res = await fetch('/api/youtube/oauth/refresh-channel', { method: 'POST' });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        setAuthError(data.error || 'Failed to refresh persistent YouTube token.');
+      }
+    } catch {
+      setAuthError('Failed to refresh persistent YouTube token.');
+    }
+    await refreshPersistentStatus().catch(() => {});
+  };
+
   const handleSaveSchedule = async (nextConfig: ScheduleConfig) => {
     setErrorBanner(null);
     const res = await fetch('/api/studio/schedule', {
@@ -536,8 +710,11 @@ export default function App() {
     setStudioState((prev) =>
       prev ? { ...prev, scheduleConfig: data.scheduleConfig! } : prev
     );
+    const savedCfg = data.scheduleConfig;
+    const morningText = savedCfg.enabled ? savedCfg.dailyTimeLocal : 'Off';
+    const nightText = savedCfg.eveningEnabled ? savedCfg.eveningTimeLocal : 'Off';
     setStatusNotice(
-      `Daily schedule saved (${data.scheduleConfig.dailyTimeLocal} ${data.scheduleConfig.timezone}).`
+      `Broadcast schedule saved (Morning ${morningText} · Night ${nightText} ${savedCfg.timezone}).`
     );
   };
 
@@ -653,15 +830,10 @@ export default function App() {
               </span>
             </div>
 
-            <div className="flex items-center gap-2 font-mono tabular-nums">
-              <Clock className="h-3.5 w-3.5 text-slate-500" />
-              <span>
-                Daily Run:{' '}
-                {studioState.scheduleConfig.enabled
-                  ? `${studioState.scheduleConfig.dailyTimeLocal} ${studioState.scheduleConfig.timezone}`
-                  : 'Paused'}
-              </span>
-            </div>
+            <ScheduleCountdown
+              config={studioState.scheduleConfig}
+              isGenerating={isGenerating}
+            />
           </div>
         )}
 
@@ -676,7 +848,7 @@ export default function App() {
             </h1>
             <p className="mx-auto mt-2 max-w-lg text-sm leading-relaxed text-slate-400">
               {isGenerating
-                ? 'Gathering verified tech headlines with Google Search, computing the nearest holiday, and synthesizing studio voice narration.'
+                ? 'Gathering live tech headlines, computing the nearest holiday, and synthesizing studio voice narration.'
                 : 'Fetching daily broadcast archive and schedule settings.'}
             </p>
           </section>
@@ -715,7 +887,7 @@ export default function App() {
                   setUploadError(null);
                   setShowYouTubeModal(true);
                 }}
-                isYouTubeConnected={Boolean(ytToken)}
+                isYouTubeConnected={Boolean(persistentStatus?.connected || ytToken)}
               />
             </div>
 
@@ -727,9 +899,14 @@ export default function App() {
                   isSigningIn={isSigningIn}
                   authError={authError}
                   scheduleConfig={studioState.scheduleConfig}
+                  persistentStatus={persistentStatus}
+                  isConnectingPersistent={isConnectingPersistent}
                   onSignIn={() => handleSignIn(false)}
                   onSignOut={handleSignOut}
                   onRetryChannel={handleRetryChannel}
+                  onConnectPersistent={handleConnectPersistent}
+                  onDisconnectPersistent={handleDisconnectPersistent}
+                  onRefreshPersistent={handleRefreshPersistent}
                 />
               )}
 
@@ -790,6 +967,8 @@ export default function App() {
           <ScheduleSettings
             config={studioState.scheduleConfig}
             isYouTubeConnected={Boolean(ytToken)}
+            persistentStatus={persistentStatus}
+            onConnectPersistent={handleConnectPersistent}
             onSave={handleSaveSchedule}
           />
         )}
@@ -830,6 +1009,11 @@ export default function App() {
                       >
                         <td className="py-3 pr-4 font-mono text-xs text-amber-400 whitespace-nowrap tabular-nums">
                           {ed.dateISO}
+                          {ed.editionSlot && (
+                            <span className="ml-1.5 text-slate-400 font-sans">
+                              · {ed.editionSlot === 'evening' ? 'Night' : 'Morning'}
+                            </span>
+                          )}
                         </td>
                         <td className="py-3 pr-4">
                           <button
@@ -918,13 +1102,15 @@ export default function App() {
       {showYouTubeModal && selectedEdition && studioState && (
         <YouTubeConfirmModal
           edition={selectedEdition}
-          channel={ytChannel}
+          channel={persistentStatus?.channel || ytChannel}
           defaultPrivacy={studioState.scheduleConfig.defaultPrivacy}
           isUploading={isUploadingYouTube}
           uploadStatusText={uploadStatusText}
           uploadError={uploadError}
-          isReconnecting={isSigningIn}
-          onReconnectGoogle={() => handleSignIn(true)}
+          isReconnecting={isSigningIn || isConnectingPersistent}
+          onReconnectGoogle={() =>
+            persistentStatus?.connected ? handleConnectPersistent() : handleSignIn(true)
+          }
           onClearError={() => setUploadError(null)}
           onConfirm={(payload) =>
             uploadBothToYouTube({

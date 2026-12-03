@@ -1,4 +1,7 @@
-import { KokoroTTS } from 'kokoro-js';
+import fs from 'fs';
+import path from 'path';
+import type { KokoroTTS } from 'kokoro-js';
+import { getDataDir } from './storage.ts';
 import type { BroadcastSegmentTiming, VoiceName } from '../src/types/studio.ts';
 
 type KokoroVoiceId = 'af_kore' | 'am_michael' | 'am_puck' | 'am_fenrir' | 'af_heart';
@@ -32,11 +35,38 @@ export interface KokoroSynthesisResult {
 
 let ttsPromise: Promise<KokoroTTS> | null = null;
 
+function resolveModelCacheDir(): string | null {
+  const explicitCache = (
+    process.env.DAYBREAK_MODEL_CACHE_DIR ||
+    process.env.HF_HUB_CACHE ||
+    ''
+  ).trim();
+  const targetDir = explicitCache
+    ? path.resolve(explicitCache)
+    : path.resolve(getDataDir(), 'models');
+  try {
+    fs.mkdirSync(targetDir, { recursive: true });
+    return targetDir;
+  } catch {
+    return null;
+  }
+}
+
 async function getKokoroInstance(): Promise<KokoroTTS> {
   if (!ttsPromise) {
-    ttsPromise = KokoroTTS.from_pretrained('onnx-community/Kokoro-82M-v1.0-ONNX', {
-      dtype: 'q8',
-    }).catch((err) => {
+    ttsPromise = (async () => {
+      const [{ env: transformersEnv }, { KokoroTTS: KokoroTTSClass }] = await Promise.all([
+        import('@huggingface/transformers'),
+        import('kokoro-js'),
+      ]);
+      const cacheDir = resolveModelCacheDir();
+      if (cacheDir) {
+        transformersEnv.cacheDir = cacheDir;
+      }
+      return KokoroTTSClass.from_pretrained('onnx-community/Kokoro-82M-v1.0-ONNX', {
+        dtype: 'q8',
+      });
+    })().catch((err) => {
       ttsPromise = null;
       throw err;
     });

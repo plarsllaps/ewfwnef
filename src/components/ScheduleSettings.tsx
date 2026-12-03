@@ -1,6 +1,7 @@
-import { useState } from 'react';
-import { Check, CheckCircle2, Copy, KeyRound, Save, Terminal, AlertCircle } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Check, CheckCircle2, Copy, KeyRound, Save, AlertCircle } from 'lucide-react';
 import { BACKDROP_ASSETS } from '../lib/videoRenderer';
+import { ScheduleCountdown } from './ScheduleCountdown';
 import type {
   BackdropTheme,
   PersistentYouTubeStatus,
@@ -53,8 +54,17 @@ export function ScheduleSettings({
   const [draft, setDraft] = useState<ScheduleConfig>(config);
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [confirmAutoUploadModal, setConfirmAutoUploadModal] = useState(false);
   const [copiedField, setCopiedField] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDraft(config);
+  }, [config]);
+
+  const timezoneOptions = TIMEZONES.includes(draft.timezone)
+    ? TIMEZONES
+    : [draft.timezone, ...TIMEZONES];
 
   const canEnableAutoUpload = isYouTubeConnected || Boolean(persistentStatus?.connected);
 
@@ -68,10 +78,13 @@ export function ScheduleSettings({
   const handleSave = async () => {
     setSaving(true);
     setSavedNotice(false);
+    setSaveError(null);
     try {
       await onSave(draft);
       setSavedNotice(true);
       setTimeout(() => setSavedNotice(false), 3000);
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : 'Could not update schedule settings.');
     } finally {
       setSaving(false);
     }
@@ -91,11 +104,14 @@ export function ScheduleSettings({
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
           <div>
             <h2 className="text-lg font-semibold text-slate-50">
-              Daily Broadcast Automation
+              Twice-Daily Broadcast Automation
             </h2>
             <p className="mt-1 text-sm text-slate-400">
-              Automatically research major tech news, calculate the nearest holiday, synthesize audio, and render a video once per day.
+              Automatically produce morning and night tech briefings, calculate the nearest holiday, synthesize audio, and render videos.
             </p>
+            <div className="mt-2 text-xs text-slate-400">
+              <ScheduleCountdown config={draft} />
+            </div>
           </div>
           <button
             type="button"
@@ -109,54 +125,88 @@ export function ScheduleSettings({
         </div>
 
         <div className="mt-6 grid gap-6 md:grid-cols-2">
-          {/* Daily Scheduler */}
+          {/* Morning & Night Scheduler */}
           <div className="space-y-4">
-            <label className="flex items-start justify-between gap-4 rounded-lg border border-slate-800 bg-[#0b0f17] p-4 cursor-pointer">
-              <div>
-                <p className="text-sm font-medium text-slate-100">Enable Daily Generation</p>
-                <p className="mt-0.5 text-xs text-slate-400">
-                  Server automatically creates a new edition once every 24 hours at the scheduled time.
-                </p>
-              </div>
-              <input
-                type="checkbox"
-                checked={draft.enabled}
-                onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })}
-                className="mt-1 h-4 w-4 accent-amber-500"
-              />
-            </label>
-
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div>
-                <label htmlFor="daily-time" className="block text-xs font-medium text-slate-300">
-                  Daily Run Time
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="rounded-lg border border-slate-800 bg-[#0b0f17] p-4 space-y-3">
+                <label className="flex items-start justify-between gap-3 cursor-pointer">
+                  <div>
+                    <p className="text-sm font-medium text-slate-100">Morning Edition</p>
+                    <p className="mt-0.5 text-xs text-slate-400">
+                      Daily AM briefing
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={draft.enabled}
+                    onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })}
+                    className="mt-0.5 h-4 w-4 accent-amber-500"
+                  />
                 </label>
-                <input
-                  id="daily-time"
-                  type="time"
-                  value={draft.dailyTimeLocal}
-                  onChange={(e) => setDraft({ ...draft, dailyTimeLocal: e.target.value })}
-                  className="mt-1.5 w-full rounded-lg border border-slate-700 bg-[#0b0f17] px-3 py-2 font-mono text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
-                />
+                <div>
+                  <label htmlFor="daily-time" className="block text-xs font-medium text-slate-300">
+                    Morning Time
+                  </label>
+                  <input
+                    id="daily-time"
+                    type="time"
+                    disabled={!draft.enabled}
+                    value={draft.dailyTimeLocal}
+                    onChange={(e) => setDraft({ ...draft, dailyTimeLocal: e.target.value })}
+                    className="mt-1.5 w-full rounded-lg border border-slate-700 bg-[#121824] px-3 py-2 font-mono text-sm text-slate-100 focus:border-amber-500 focus:outline-none disabled:opacity-45"
+                  />
+                </div>
               </div>
 
-              <div>
-                <label htmlFor="daily-tz" className="block text-xs font-medium text-slate-300">
-                  Timezone
+              <div className="rounded-lg border border-slate-800 bg-[#0b0f17] p-4 space-y-3">
+                <label className="flex items-start justify-between gap-3 cursor-pointer">
+                  <div>
+                    <p className="text-sm font-medium text-slate-100">Night Edition</p>
+                    <p className="mt-0.5 text-xs text-slate-400">
+                      Daily PM recap
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={draft.eveningEnabled ?? true}
+                    onChange={(e) =>
+                      setDraft({ ...draft, eveningEnabled: e.target.checked })
+                    }
+                    className="mt-0.5 h-4 w-4 accent-amber-500"
+                  />
                 </label>
-                <select
-                  id="daily-tz"
-                  value={draft.timezone}
-                  onChange={(e) => setDraft({ ...draft, timezone: e.target.value })}
-                  className="mt-1.5 w-full rounded-lg border border-slate-700 bg-[#0b0f17] px-3 py-2 text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
-                >
-                  {TIMEZONES.map((tz) => (
-                    <option key={tz} value={tz}>
-                      {tz}
-                    </option>
-                  ))}
-                </select>
+                <div>
+                  <label htmlFor="evening-time" className="block text-xs font-medium text-slate-300">
+                    Night Time
+                  </label>
+                  <input
+                    id="evening-time"
+                    type="time"
+                    disabled={!(draft.eveningEnabled ?? true)}
+                    value={draft.eveningTimeLocal || '20:00'}
+                    onChange={(e) => setDraft({ ...draft, eveningTimeLocal: e.target.value })}
+                    className="mt-1.5 w-full rounded-lg border border-slate-700 bg-[#121824] px-3 py-2 font-mono text-sm text-slate-100 focus:border-amber-500 focus:outline-none disabled:opacity-45"
+                  />
+                </div>
               </div>
+            </div>
+
+            <div>
+              <label htmlFor="daily-tz" className="block text-xs font-medium text-slate-300">
+                Schedule Timezone
+              </label>
+              <select
+                id="daily-tz"
+                value={draft.timezone}
+                onChange={(e) => setDraft({ ...draft, timezone: e.target.value })}
+                className="mt-1.5 w-full rounded-lg border border-slate-700 bg-[#0b0f17] px-3 py-2 text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+              >
+                {timezoneOptions.map((tz) => (
+                  <option key={tz} value={tz}>
+                    {tz}
+                  </option>
+                ))}
+              </select>
             </div>
 
             <label className="flex items-start justify-between gap-4 rounded-lg border border-slate-800 bg-[#0b0f17] p-4 cursor-pointer">
@@ -290,17 +340,22 @@ export function ScheduleSettings({
             </div>
           </div>
         </div>
+        {saveError && (
+          <div className="mt-4 rounded-lg border border-red-800/70 bg-red-950/35 px-4 py-2.5 text-xs text-red-200">
+            {saveError}
+          </div>
+        )}
       </section>
 
-      {/* External Cron & Persistent OAuth Automation */}
+      {/* Persistent Offline YouTube OAuth */}
       <section className="rounded-xl border border-slate-800/90 bg-[#121824] p-6">
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
           <div>
             <h2 className="text-base font-semibold text-slate-50">
-              Hands-Off Server Automation &amp; External Cron
+              Persistent Offline YouTube Access
             </h2>
             <p className="mt-1 text-sm text-slate-400">
-              Run generation, headless FFmpeg rendering, and YouTube upload (with AI disclosure) without keeping a browser tab open.
+              Store an encrypted Google OAuth refresh token on the server so scheduled broadcasts upload with AI disclosure without re-signing in.
             </p>
           </div>
           {persistentStatus?.oauthConfigured && !persistentStatus.connected && (
@@ -315,12 +370,12 @@ export function ScheduleSettings({
           )}
         </div>
 
-        <div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="mt-5 grid gap-3 sm:grid-cols-3">
           {[
             {
-              label: 'Server FFmpeg Renderer',
-              ok: Boolean(persistentStatus?.ffmpegAvailable),
-              okText: 'Ready (headless .webm)',
+              label: 'Canvas Studio Renderer',
+              ok: true,
+              okText: 'Ready (16:9 & Shorts .webm)',
               badText: 'Unavailable',
             },
             {
@@ -334,12 +389,6 @@ export function ScheduleSettings({
               ok: Boolean(persistentStatus?.connected),
               okText: persistentStatus?.channel?.title || 'Encrypted on server',
               badText: 'Not authorized yet',
-            },
-            {
-              label: 'External Cron Secret',
-              ok: Boolean(persistentStatus?.cronConfigured),
-              okText: 'CRON_SECRET active',
-              badText: 'Set CRON_SECRET in Secrets',
             },
           ].map((item) => (
             <div
@@ -366,65 +415,30 @@ export function ScheduleSettings({
         </div>
 
         {persistentStatus && (
-          <div className="mt-5 grid gap-4 md:grid-cols-2">
-            <div className="rounded-lg border border-slate-800 bg-[#0b0f17] p-4 space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-medium text-slate-300">
-                  Authorized OAuth Redirect URI
-                </span>
-                <button
-                  type="button"
-                  onClick={() => copyValue('callback', persistentStatus.callbackUrl)}
-                  className="inline-flex items-center gap-1 text-xs font-medium text-amber-400 hover:text-amber-300"
-                >
-                  {copiedField === 'callback' ? (
-                    <Check className="h-3.5 w-3.5" />
-                  ) : (
-                    <Copy className="h-3.5 w-3.5" />
-                  )}
-                  <span>{copiedField === 'callback' ? 'Copied' : 'Copy'}</span>
-                </button>
-              </div>
-              <p className="break-all font-mono text-[11px] text-slate-200">
-                {persistentStatus.callbackUrl}
-              </p>
-              <p className="text-[11px] leading-relaxed text-slate-400">
-                Add this exact URL to your Google Cloud Web OAuth Client&apos;s Authorized redirect URIs, and store <code className="text-slate-300">GOOGLE_CLIENT_ID</code> and <code className="text-slate-300">GOOGLE_CLIENT_SECRET</code> in Settings &rarr; Secrets.
-              </p>
+          <div className="mt-5 rounded-lg border border-slate-800 bg-[#0b0f17] p-4 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-slate-300">
+                Authorized OAuth Redirect URI
+              </span>
+              <button
+                type="button"
+                onClick={() => copyValue('callback', persistentStatus.callbackUrl)}
+                className="inline-flex items-center gap-1 text-xs font-medium text-amber-400 hover:text-amber-300"
+              >
+                {copiedField === 'callback' ? (
+                  <Check className="h-3.5 w-3.5" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                <span>{copiedField === 'callback' ? 'Copied' : 'Copy'}</span>
+              </button>
             </div>
-
-            <div className="rounded-lg border border-slate-800 bg-[#0b0f17] p-4 space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-300">
-                  <Terminal className="h-3.5 w-3.5 text-amber-400" />
-                  <span>External Cron Endpoint (POST)</span>
-                </span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    copyValue(
-                      'curl',
-                      `curl -X POST "${persistentStatus.cronEndpointUrl}" -H "X-Cron-Secret: <YOUR_CRON_SECRET>"`
-                    )
-                  }
-                  className="inline-flex items-center gap-1 text-xs font-medium text-amber-400 hover:text-amber-300"
-                >
-                  {copiedField === 'curl' ? (
-                    <Check className="h-3.5 w-3.5" />
-                  ) : (
-                    <Copy className="h-3.5 w-3.5" />
-                  )}
-                  <span>{copiedField === 'curl' ? 'Copied' : 'Copy cURL'}</span>
-                </button>
-              </div>
-              <p className="break-all font-mono text-[11px] text-slate-200">
-                {persistentStatus.cronEndpointUrl}
-              </p>
-              <p className="text-[11px] leading-relaxed text-slate-400">
-                Trigger daily from Cloud Scheduler, cron-job.org, or GitHub Actions using header{' '}
-                <code className="text-slate-300">X-Cron-Secret: &lt;CRON_SECRET&gt;</code>.
-              </p>
-            </div>
+            <p className="break-all font-mono text-[11px] text-slate-200">
+              {persistentStatus.callbackUrl}
+            </p>
+            <p className="text-[11px] leading-relaxed text-slate-400">
+              Add this exact URL to your Google Cloud Web OAuth Client&apos;s Authorized redirect URIs, and store <code className="text-slate-300">GOOGLE_CLIENT_ID</code> and <code className="text-slate-300">GOOGLE_CLIENT_SECRET</code> in Settings &rarr; Secrets.
+            </p>
           </div>
         )}
       </section>

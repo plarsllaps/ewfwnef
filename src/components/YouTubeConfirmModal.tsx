@@ -264,8 +264,9 @@ export function YouTubeConfirmModal({
             onClick={() => {
               onClearError?.();
               onConfirm({
-                landscapeTitle: landscapeTitle.trim(),
-                shortsTitle: shortsTitle.trim(),
+                landscapeTitle: landscapeTitle.trim() || edition.headline,
+                shortsTitle:
+                  shortsTitle.trim() || `${edition.headline.slice(0, 88)} #Shorts`,
                 description,
                 privacyStatus,
                 uploadLandscape,

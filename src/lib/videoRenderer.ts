@@ -38,7 +38,9 @@ function wrapTextLines(
   maxWidth: number,
   maxLines: number
 ): string[] {
-  const words = text.trim().split(/\s+/);
+  const cleaned = (text || '').trim();
+  if (!cleaned) return [];
+  const words = cleaned.split(/\s+/);
   const lines: string[] = [];
   let current = '';
 
@@ -156,6 +158,179 @@ export function getBroadcastTimeline(
   });
 }
 
+interface CachedIntroLayout {
+  titleLines: string[];
+  holLines: string[];
+  tieLines: string[];
+}
+
+interface CachedStoryLayout {
+  headlineLines: string[];
+  summaryLines: string[];
+  impactLines: string[];
+  srcText: string;
+  srcWidth: number;
+}
+
+interface CachedOutroLayout {
+  signLines: string[];
+  holOutro: string[];
+}
+
+interface PreparedBroadcastLayout {
+  timeline: BroadcastSegmentTiming[];
+  intro: CachedIntroLayout;
+  stories: CachedStoryLayout[];
+  outro: CachedOutroLayout;
+  tickerText: string;
+  tickerWidth: number;
+}
+
+const layoutCache = new Map<string, PreparedBroadcastLayout>();
+const gradientCache = new WeakMap<
+  CanvasRenderingContext2D,
+  { height: number; grad: CanvasGradient }
+>();
+
+function getScrimGradient(ctx: CanvasRenderingContext2D, height: number): CanvasGradient {
+  const cached = gradientCache.get(ctx);
+  if (cached && cached.height === height) {
+    return cached.grad;
+  }
+  const grad = ctx.createLinearGradient(0, 0, 0, height);
+  grad.addColorStop(0, 'rgba(9, 13, 20, 0.88)');
+  grad.addColorStop(0.5, 'rgba(11, 16, 26, 0.74)');
+  grad.addColorStop(1, 'rgba(9, 13, 20, 0.95)');
+  gradientCache.set(ctx, { height, grad });
+  return grad;
+}
+
+function getPreparedLayout(
+  ctx: CanvasRenderingContext2D,
+  edition: DailyEdition,
+  width: number,
+  height: number,
+  totalDur: number
+): PreparedBroadcastLayout {
+  const isVertical = height > width;
+  const padX = isVertical ? 48 : 64;
+  const fontsStatus =
+    typeof document !== 'undefined' && document.fonts ? document.fonts.status : 'loaded';
+  const cacheKey = `${edition.id}|${edition.createdAt}|${width}x${height}|${totalDur.toFixed(2)}|${fontsStatus}`;
+
+  const hit = layoutCache.get(cacheKey);
+  if (hit) return hit;
+
+  const timeline = getBroadcastTimeline(edition, totalDur);
+  const stories = edition.stories.length > 0 ? edition.stories : [];
+
+  // Pre-wrap Intro text
+  let introTitleLines: string[];
+  let introHolLines: string[];
+  let introTieLines: string[];
+
+  if (isVertical) {
+    const cardW = width - padX * 2;
+    ctx.font = '700 44px "Plus Jakarta Sans", system-ui, sans-serif';
+    introTitleLines = wrapTextLines(ctx, edition.headline, width - padX * 2, 4);
+    ctx.font = '700 34px "Plus Jakarta Sans", system-ui, sans-serif';
+    introHolLines = wrapTextLines(ctx, edition.nearestHoliday.name, cardW - 56, 2);
+    ctx.font = '400 19px "DM Sans", system-ui, sans-serif';
+    introTieLines = wrapTextLines(
+      ctx,
+      edition.holidayTieIn || edition.nearestHoliday.summary,
+      cardW - 56,
+      3
+    );
+  } else {
+    const cardW = 386;
+    ctx.font = '700 44px "Plus Jakarta Sans", system-ui, sans-serif';
+    introTitleLines = wrapTextLines(ctx, edition.headline, 720, 3);
+    ctx.font = '700 30px "Plus Jakarta Sans", system-ui, sans-serif';
+    introHolLines = wrapTextLines(ctx, edition.nearestHoliday.name, cardW - 56, 2);
+    ctx.font = '400 16px "DM Sans", system-ui, sans-serif';
+    introTieLines = wrapTextLines(
+      ctx,
+      edition.holidayTieIn || edition.nearestHoliday.summary,
+      cardW - 56,
+      4
+    );
+  }
+
+  // Pre-wrap Story cards
+  const storyLayouts: CachedStoryLayout[] = stories.map((story) => {
+    const srcText = `Source: ${story.sourceTitle || 'Verified Briefing'}`;
+    if (isVertical) {
+      const cardW = width - padX * 2;
+      ctx.font = '700 38px "Plus Jakarta Sans", system-ui, sans-serif';
+      const headlineLines = wrapTextLines(ctx, story.title, cardW - 64, 3);
+      ctx.font = '400 25px "DM Sans", system-ui, sans-serif';
+      const summaryLines = wrapTextLines(ctx, story.summary, cardW - 64, 6);
+      ctx.font = '500 22px "DM Sans", system-ui, sans-serif';
+      const impactLines = wrapTextLines(ctx, story.impact, cardW - 64, 4);
+      return { headlineLines, summaryLines, impactLines, srcText, srcWidth: 0 };
+    } else {
+      ctx.font = '700 36px "Plus Jakarta Sans", system-ui, sans-serif';
+      const headlineLines = wrapTextLines(ctx, story.title, width - 208, 2);
+      ctx.font = '400 22px "DM Sans", system-ui, sans-serif';
+      const summaryLines = wrapTextLines(ctx, story.summary, width - 208, 3);
+      ctx.font = '500 18px "DM Sans", system-ui, sans-serif';
+      const impactLines = wrapTextLines(ctx, story.impact, width - 380, 2);
+      ctx.font = '500 14px "JetBrains Mono", monospace';
+      const srcWidth = ctx.measureText(srcText).width;
+      return { headlineLines, summaryLines, impactLines, srcText, srcWidth };
+    }
+  });
+
+  // Pre-wrap Outro text
+  let signLines: string[] = [];
+  let holOutro: string[] = [];
+  if (isVertical) {
+    ctx.font = '700 48px "Plus Jakarta Sans", system-ui, sans-serif';
+    signLines = wrapTextLines(ctx, 'See you tomorrow on Daybreak Tech.', width - padX * 2, 3);
+    ctx.font = '400 24px "DM Sans", system-ui, sans-serif';
+    holOutro = wrapTextLines(
+      ctx,
+      `${edition.dayLabel} · ${edition.nearestHoliday.name} (${
+        edition.nearestHoliday.daysAway === 0
+          ? 'Today'
+          : `${edition.nearestHoliday.daysAway} days away`
+      })`,
+      width - padX * 2,
+      3
+    );
+  }
+
+  // Pre-measure Ticker text
+  const tickerText = [
+    edition.dayLabel,
+    `Nearest Holiday: ${edition.nearestHoliday.name} (${edition.nearestHoliday.dateISO})`,
+    ...stories.map((s) => `${s.category}: ${s.title}`),
+  ].join('   ·   ');
+  ctx.font = '500 17px "DM Sans", system-ui, sans-serif';
+  const tickerWidth = ctx.measureText(tickerText).width;
+
+  const prepared: PreparedBroadcastLayout = {
+    timeline,
+    intro: {
+      titleLines: introTitleLines,
+      holLines: introHolLines,
+      tieLines: introTieLines,
+    },
+    stories: storyLayouts,
+    outro: { signLines, holOutro },
+    tickerText,
+    tickerWidth,
+  };
+
+  if (layoutCache.size >= 8) {
+    const oldestKey = layoutCache.keys().next().value;
+    if (oldestKey) layoutCache.delete(oldestKey);
+  }
+  layoutCache.set(cacheKey, prepared);
+  return prepared;
+}
+
 export function drawBroadcastFrame(params: {
   ctx: CanvasRenderingContext2D;
   width: number;
@@ -172,7 +347,8 @@ export function drawBroadcastFrame(params: {
   const t = Math.min(Math.max(0, currentTime), totalDur);
 
   const stories = edition.stories.length > 0 ? edition.stories : [];
-  const timeline = getBroadcastTimeline(edition, totalDur);
+  const layout = getPreparedLayout(ctx, edition, width, height, totalDur);
+  const timeline = layout.timeline;
 
   let activeIdx = timeline.findIndex((seg) => t >= seg.startSec && t < seg.endSec);
   if (activeIdx === -1) {
@@ -213,11 +389,7 @@ export function drawBroadcastFrame(params: {
     ctx.restore();
   }
 
-  const grad = ctx.createLinearGradient(0, 0, 0, height);
-  grad.addColorStop(0, 'rgba(9, 13, 20, 0.88)');
-  grad.addColorStop(0.5, 'rgba(11, 16, 26, 0.74)');
-  grad.addColorStop(1, 'rgba(9, 13, 20, 0.95)');
-  ctx.fillStyle = grad;
+  ctx.fillStyle = getScrimGradient(ctx, height);
   ctx.fillRect(0, 0, width, height);
 
   const padX = isVertical ? 48 : 64;
@@ -240,6 +412,7 @@ export function drawBroadcastFrame(params: {
   ctx.fillStyle = '#f8fafc';
   ctx.textBaseline = 'middle';
   ctx.fillText('DAYBREAK TECH', padX + 22, 55);
+  const brandWidth = ctx.measureText('DAYBREAK TECH').width;
 
   const timecodeText = `${formatTimecode(t)} / ${formatTimecode(totalDur)}`;
   ctx.font = '500 16px "JetBrains Mono", monospace';
@@ -254,7 +427,7 @@ export function drawBroadcastFrame(params: {
   } else {
     ctx.font = '500 16px "DM Sans", system-ui, sans-serif';
     ctx.fillStyle = '#94a3b8';
-    ctx.fillText(`·  ${edition.dayLabel}`, 276, 55);
+    ctx.fillText(`·  ${edition.dayLabel}`, padX + 22 + brandWidth + 16, 55);
   }
 
   let segmentInfo: BroadcastSegmentInfo = {
@@ -277,8 +450,7 @@ export function drawBroadcastFrame(params: {
 
       ctx.font = '700 44px "Plus Jakarta Sans", system-ui, sans-serif';
       ctx.fillStyle = '#f8fafc';
-      const titleLines = wrapTextLines(ctx, edition.headline, width - padX * 2, 4);
-      titleLines.forEach((line, idx) => {
+      layout.intro.titleLines.forEach((line, idx) => {
         ctx.fillText(line, padX, 242 + idx * 56);
       });
 
@@ -299,8 +471,7 @@ export function drawBroadcastFrame(params: {
 
       ctx.font = '700 34px "Plus Jakarta Sans", system-ui, sans-serif';
       ctx.fillStyle = '#f8fafc';
-      const holLines = wrapTextLines(ctx, edition.nearestHoliday.name, cardW - 56, 2);
-      holLines.forEach((line, idx) => {
+      layout.intro.holLines.forEach((line, idx) => {
         ctx.fillText(line, padX + 28, cardY + 94 + idx * 42);
       });
 
@@ -319,15 +490,9 @@ export function drawBroadcastFrame(params: {
       ctx.fillStyle = '#cbd5e1';
       ctx.fillText(`Calendar Date: ${edition.nearestHoliday.dateISO}`, padX + 28, cardY + 232);
 
-      const tieLines = wrapTextLines(
-        ctx,
-        edition.holidayTieIn || edition.nearestHoliday.summary,
-        cardW - 56,
-        3
-      );
       ctx.font = '400 19px "DM Sans", system-ui, sans-serif';
       ctx.fillStyle = '#94a3b8';
-      tieLines.forEach((line, idx) => {
+      layout.intro.tieLines.forEach((line, idx) => {
         ctx.fillText(line, padX + 28, cardY + 282 + idx * 28);
       });
 
@@ -346,8 +511,7 @@ export function drawBroadcastFrame(params: {
 
       ctx.font = '700 44px "Plus Jakarta Sans", system-ui, sans-serif';
       ctx.fillStyle = '#f8fafc';
-      const titleLines = wrapTextLines(ctx, edition.headline, 720, 3);
-      titleLines.forEach((line, idx) => {
+      layout.intro.titleLines.forEach((line, idx) => {
         ctx.fillText(line, 64, 212 + idx * 54);
       });
 
@@ -370,8 +534,7 @@ export function drawBroadcastFrame(params: {
 
       ctx.font = '700 30px "Plus Jakarta Sans", system-ui, sans-serif';
       ctx.fillStyle = '#f8fafc';
-      const holLines = wrapTextLines(ctx, edition.nearestHoliday.name, cardW - 56, 2);
-      holLines.forEach((line, idx) => {
+      layout.intro.holLines.forEach((line, idx) => {
         ctx.fillText(line, cardX + 28, cardY + 84 + idx * 38);
       });
 
@@ -390,15 +553,9 @@ export function drawBroadcastFrame(params: {
       ctx.fillStyle = '#cbd5e1';
       ctx.fillText(`Date: ${edition.nearestHoliday.dateISO}`, cardX + 28, cardY + 220);
 
-      const tieLines = wrapTextLines(
-        ctx,
-        edition.holidayTieIn || edition.nearestHoliday.summary,
-        cardW - 56,
-        4
-      );
       ctx.font = '400 16px "DM Sans", system-ui, sans-serif';
       ctx.fillStyle = '#94a3b8';
-      tieLines.forEach((line, idx) => {
+      layout.intro.tieLines.forEach((line, idx) => {
         ctx.fillText(line, cardX + 28, cardY + 266 + idx * 24);
       });
 
@@ -430,6 +587,8 @@ export function drawBroadcastFrame(params: {
     ctx.save();
     ctx.globalAlpha = fade;
 
+    const storyLayout = layout.stories[storyIdx];
+
     if (isVertical) {
       // VERTICAL 9:16 STORY CARD
       ctx.font = '600 16px "JetBrains Mono", monospace';
@@ -458,16 +617,14 @@ export function drawBroadcastFrame(params: {
 
       ctx.font = '700 38px "Plus Jakarta Sans", system-ui, sans-serif';
       ctx.fillStyle = '#f8fafc';
-      const headlineLines = wrapTextLines(ctx, story.title, cardW - 64, 3);
-      headlineLines.forEach((line, idx) => {
+      storyLayout.headlineLines.forEach((line, idx) => {
         ctx.fillText(line, cardX + 32, cardY + 64 + idx * 48);
       });
 
-      const summaryY = cardY + 64 + headlineLines.length * 48 + 32;
+      const summaryY = cardY + 64 + storyLayout.headlineLines.length * 48 + 32;
       ctx.font = '400 25px "DM Sans", system-ui, sans-serif';
       ctx.fillStyle = '#e2e8f0';
-      const summaryLines = wrapTextLines(ctx, story.summary, cardW - 64, 6);
-      summaryLines.forEach((line, idx) => {
+      storyLayout.summaryLines.forEach((line, idx) => {
         ctx.fillText(line, cardX + 32, summaryY + idx * 36);
       });
 
@@ -484,18 +641,13 @@ export function drawBroadcastFrame(params: {
 
       ctx.font = '500 22px "DM Sans", system-ui, sans-serif';
       ctx.fillStyle = '#f1f5f9';
-      const impactLines = wrapTextLines(ctx, story.impact, cardW - 64, 4);
-      impactLines.forEach((line, idx) => {
+      storyLayout.impactLines.forEach((line, idx) => {
         ctx.fillText(line, cardX + 32, divY + 74 + idx * 32);
       });
 
       ctx.font = '500 15px "JetBrains Mono", monospace';
       ctx.fillStyle = '#fbbf24';
-      ctx.fillText(
-        `Source: ${story.sourceTitle || 'Verified Briefing'}`,
-        cardX + 32,
-        cardY + cardH - 34
-      );
+      ctx.fillText(storyLayout.srcText, cardX + 32, cardY + cardH - 34);
     } else {
       // LANDSCAPE 16:9 STORY CARD
       ctx.font = '600 15px "JetBrains Mono", monospace';
@@ -519,16 +671,14 @@ export function drawBroadcastFrame(params: {
 
       ctx.font = '700 36px "Plus Jakarta Sans", system-ui, sans-serif';
       ctx.fillStyle = '#f8fafc';
-      const headlineLines = wrapTextLines(ctx, story.title, width - 208, 2);
-      headlineLines.forEach((line, idx) => {
+      storyLayout.headlineLines.forEach((line, idx) => {
         ctx.fillText(line, 104, 232 + idx * 46);
       });
 
       ctx.font = '400 22px "DM Sans", system-ui, sans-serif';
       ctx.fillStyle = '#e2e8f0';
-      const summaryStartY = 232 + headlineLines.length * 46 + 22;
-      const summaryLines = wrapTextLines(ctx, story.summary, width - 208, 3);
-      summaryLines.forEach((line, idx) => {
+      const summaryStartY = 232 + storyLayout.headlineLines.length * 46 + 22;
+      storyLayout.summaryLines.forEach((line, idx) => {
         ctx.fillText(line, 104, summaryStartY + idx * 32);
       });
 
@@ -545,16 +695,13 @@ export function drawBroadcastFrame(params: {
 
       ctx.font = '500 18px "DM Sans", system-ui, sans-serif';
       ctx.fillStyle = '#f1f5f9';
-      const impactLines = wrapTextLines(ctx, story.impact, width - 380, 2);
-      impactLines.forEach((line, idx) => {
+      storyLayout.impactLines.forEach((line, idx) => {
         ctx.fillText(line, 104, divY + 58 + idx * 26);
       });
 
       ctx.font = '500 14px "JetBrains Mono", monospace';
       ctx.fillStyle = '#fbbf24';
-      const srcText = `Source: ${story.sourceTitle || 'Verified Briefing'}`;
-      const srcWidth = ctx.measureText(srcText).width;
-      ctx.fillText(srcText, width - 104 - srcWidth, divY + 28);
+      ctx.fillText(storyLayout.srcText, width - 104 - storyLayout.srcWidth, divY + 28);
     }
 
     ctx.restore();
@@ -574,29 +721,13 @@ export function drawBroadcastFrame(params: {
 
       ctx.font = '700 48px "Plus Jakarta Sans", system-ui, sans-serif';
       ctx.fillStyle = '#f8fafc';
-      const signLines = wrapTextLines(
-        ctx,
-        'See you tomorrow on Daybreak Tech.',
-        width - padX * 2,
-        3
-      );
-      signLines.forEach((line, idx) => {
+      layout.outro.signLines.forEach((line, idx) => {
         ctx.fillText(line, padX, 330 + idx * 60);
       });
 
       ctx.font = '400 24px "DM Sans", system-ui, sans-serif';
       ctx.fillStyle = '#cbd5e1';
-      const holOutro = wrapTextLines(
-        ctx,
-        `${edition.dayLabel} · ${edition.nearestHoliday.name} (${
-          edition.nearestHoliday.daysAway === 0
-            ? 'Today'
-            : `${edition.nearestHoliday.daysAway} days away`
-        })`,
-        width - padX * 2,
-        3
-      );
-      holOutro.forEach((line, idx) => {
+      layout.outro.holOutro.forEach((line, idx) => {
         ctx.fillText(line, padX, 540 + idx * 34);
       });
 
@@ -669,12 +800,6 @@ export function drawBroadcastFrame(params: {
   ctx.fillStyle = '#090d14';
   ctx.fillText('TECH BRIEF', isVertical ? 22 : 36, height - tickerH / 2);
 
-  const tickerText = [
-    edition.dayLabel,
-    `Nearest Holiday: ${edition.nearestHoliday.name} (${edition.nearestHoliday.dateISO})`,
-    ...stories.map((s) => `${s.category}: ${s.title}`),
-  ].join('   ·   ');
-
   ctx.save();
   ctx.beginPath();
   ctx.rect(tickerLabelW + 16, height - tickerH, width - tickerLabelW - 36, tickerH);
@@ -682,11 +807,10 @@ export function drawBroadcastFrame(params: {
 
   ctx.font = '500 17px "DM Sans", system-ui, sans-serif';
   ctx.fillStyle = '#e2e8f0';
-  const textWidth = ctx.measureText(tickerText).width;
-  const scrollSpan = textWidth + width;
+  const scrollSpan = layout.tickerWidth + width;
   const pxOffset = (t * 95) % scrollSpan;
-  ctx.fillText(tickerText, width - pxOffset, height - tickerH / 2);
-  ctx.fillText(tickerText, width - pxOffset + scrollSpan, height - tickerH / 2);
+  ctx.fillText(layout.tickerText, width - pxOffset, height - tickerH / 2);
+  ctx.fillText(layout.tickerText, width - pxOffset + scrollSpan, height - tickerH / 2);
   ctx.restore();
 
   return segmentInfo;
@@ -702,10 +826,18 @@ export async function renderEditionToWebm(params: {
   const width = format === 'shorts' ? 720 : 1280;
   const height = format === 'shorts' ? 1280 : 720;
 
+  // Ensure web fonts finish loading before measuring/caching lines so text never jumps mid-video
+  if (typeof document !== 'undefined' && document.fonts?.ready) {
+    await Promise.race([
+      document.fonts.ready,
+      new Promise<void>((resolve) => setTimeout(resolve, 600)),
+    ]);
+  }
+
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext('2d', { alpha: false });
   if (!ctx) {
     throw new Error('Could not initialize 2D canvas context for video rendering.');
   }
@@ -717,36 +849,59 @@ export async function renderEditionToWebm(params: {
     (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
   const audioCtx = new AudioCtx();
   if (audioCtx.state === 'suspended') {
-    await audioCtx.resume();
+    await Promise.race([
+      audioCtx.resume().catch(() => {}),
+      new Promise<void>((resolve) => setTimeout(resolve, 450)),
+    ]);
+    if (audioCtx.state === 'suspended') {
+      await audioCtx.close().catch(() => {});
+      throw new Error(
+        'AUTOPLAY_BLOCKED: Click Render 16:9 + Shorts to start browser audio and video encoding.'
+      );
+    }
   }
 
-  const analyser = audioCtx.createAnalyser();
-  analyser.fftSize = 64;
-  const freqData = new Uint8Array(analyser.frequencyBinCount);
-  const dest = audioCtx.createMediaStreamDestination();
-  analyser.connect(dest);
-
+  let combinedStream: MediaStream | null = null;
   let audioBuffer: AudioBuffer | null = null;
   let source: AudioBufferSourceNode | null = null;
   const cleanupNodes: Array<() => void> = [];
+  try {
+    const analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 64;
+    analyser.smoothingTimeConstant = 0.72;
+    const freqData = new Uint8Array(analyser.frequencyBinCount);
+    const dest = audioCtx.createMediaStreamDestination();
+    analyser.connect(dest);
 
   if (edition.audioUrl) {
-    const audioRes = await fetch(edition.audioUrl, { signal });
-    if (!audioRes.ok) {
-      throw new Error('Could not load generated narration audio.');
+    let audioRes = await fetch(edition.audioUrl, { signal }).catch(() => null);
+    if (!audioRes || !audioRes.ok) {
+      const recoverRes = await fetch(`/api/editions/${edition.id}/ensure-audio`, {
+        method: 'POST',
+        signal,
+      }).catch(() => null);
+      if (recoverRes?.ok) {
+        const recovered = (await recoverRes.json().catch(() => ({}))) as {
+          audioUrl?: string;
+        };
+        const retryUrl = recovered.audioUrl || edition.audioUrl;
+        audioRes = await fetch(retryUrl, { signal }).catch(() => null);
+      }
     }
-    const arrayBuffer = await audioRes.arrayBuffer();
-    audioBuffer = await audioCtx.decodeAudioData(arrayBuffer);
-    source = audioCtx.createBufferSource();
-    source.buffer = audioBuffer;
-    source.connect(analyser);
+    if (audioRes && audioRes.ok) {
+      const arrayBuffer = await audioRes.arrayBuffer();
+      audioBuffer = await audioCtx.decodeAudioData(arrayBuffer);
+      source = audioCtx.createBufferSource();
+      source.buffer = audioBuffer;
+      source.connect(analyser);
+    }
   }
 
   const rawDuration = Math.max(8, audioBuffer?.duration || edition.audioDurationSec || 36);
   // YouTube Shorts must be <= 60s
   const duration = format === 'shorts' ? Math.min(58, rawDuration) : rawDuration;
 
-  if (!edition.audioUrl) {
+  if (!audioBuffer) {
     const masterGain = audioCtx.createGain();
     masterGain.gain.value = 0.14;
     masterGain.connect(analyser);
@@ -791,108 +946,212 @@ export async function renderEditionToWebm(params: {
     });
   }
 
-  const combinedStream = new MediaStream([
-    ...canvas.captureStream(30).getVideoTracks(),
-    ...dest.stream.getAudioTracks(),
-  ]);
-
-  const mimeCandidates = [
-    'video/webm;codecs=vp9,opus',
-    'video/webm;codecs=vp8,opus',
-    'video/webm',
-  ];
-  const selectedMime =
-    mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || 'video/webm';
-
-  const recorder = new MediaRecorder(combinedStream, {
-    mimeType: selectedMime,
-    videoBitsPerSecond: 3_500_000,
-    audioBitsPerSecond: 128_000,
+  // Paint initial frame and warm layout cache before starting MediaRecorder
+  drawBroadcastFrame({
+    ctx,
+    width,
+    height,
+    edition,
+    currentTime: 0,
+    duration,
+    backdropImg,
+    audioLevels: freqData,
   });
 
-  const chunks: BlobPart[] = [];
-  recorder.ondataavailable = (ev) => {
-    if (ev.data && ev.data.size > 0) {
-      chunks.push(ev.data);
-    }
-  };
+  // Use manual captureStream(0) + requestFrame() when supported so frames emit in lockstep
+  // with canvas draws (eliminating 60Hz/144Hz-vs-30Hz beat-frequency judder).
+  const probeStream = canvas.captureStream(0);
+  const probeTrack = probeStream.getVideoTracks()[0] as
+    | (MediaStreamTrack & { requestFrame?: () => void })
+    | undefined;
+  const supportsManualFrameCapture = Boolean(
+    probeTrack && typeof probeTrack.requestFrame === 'function'
+  );
 
-  return new Promise<Blob>((resolve, reject) => {
-    let rafId = 0;
-    let stopped = false;
+  let videoStream: MediaStream;
+  let videoTrack: (MediaStreamTrack & { requestFrame?: () => void }) | undefined;
+  if (supportsManualFrameCapture && probeTrack) {
+    videoStream = probeStream;
+    videoTrack = probeTrack;
+  } else {
+    probeStream.getTracks().forEach((t) => t.stop());
+    videoStream = canvas.captureStream(30);
+    videoTrack = videoStream.getVideoTracks()[0] as
+      | (MediaStreamTrack & { requestFrame?: () => void })
+      | undefined;
+  }
 
-    const cleanup = () => {
-      if (rafId) cancelAnimationFrame(rafId);
-      try {
-        source?.stop();
-      } catch {
-        // ignore if already stopped
+    combinedStream = new MediaStream([
+      ...videoStream.getVideoTracks(),
+      ...dest.stream.getAudioTracks(),
+    ]);
+
+    // Prioritize VP8 over software VP9 for stutter-free real-time 30fps MediaRecorder encoding
+    const mimeCandidates = [
+      'video/webm;codecs=vp8,opus',
+      'video/webm;codecs=vp9,opus',
+      'video/webm',
+    ];
+    const selectedMime =
+      mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || 'video/webm';
+
+    const recorder = new MediaRecorder(combinedStream, {
+      mimeType: selectedMime,
+      videoBitsPerSecond: 3_000_000,
+      audioBitsPerSecond: 128_000,
+    });
+
+    const chunks: BlobPart[] = [];
+    recorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) {
+        chunks.push(ev.data);
       }
-      for (const fn of cleanupNodes) fn();
-      audioCtx.close().catch(() => {});
     };
 
-    const handleAbort = () => {
-      if (stopped) return;
-      stopped = true;
-      if (recorder.state !== 'inactive') {
-        recorder.stop();
-      }
-      cleanup();
-      reject(new Error('Video rendering cancelled.'));
-    };
+    const streamToClean = combinedStream;
+    return await new Promise<Blob>((resolve, reject) => {
+      const TARGET_FPS = 30;
+      const FRAME_INTERVAL_SEC = 1 / TARGET_FPS;
+      let rafId = 0;
+      let worker: Worker | null = null;
+      let workerUrl: string | null = null;
+      let stopped = false;
+      let lastReportedPct = -1;
+      let lastDrawnFrameIdx = -1;
 
-    signal?.addEventListener('abort', handleAbort, { once: true });
+      const cleanup = () => {
+        if (rafId) cancelAnimationFrame(rafId);
+        if (worker) {
+          worker.terminate();
+          worker = null;
+        }
+        if (workerUrl) {
+          URL.revokeObjectURL(workerUrl);
+          workerUrl = null;
+        }
+        try {
+          source?.stop();
+        } catch {
+          // ignore if already stopped
+        }
+        for (const fn of cleanupNodes) fn();
+        streamToClean.getTracks().forEach((track) => track.stop());
+        audioCtx.close().catch(() => {});
+      };
 
-    recorder.onstop = () => {
-      if (stopped) return;
-      stopped = true;
-      cleanup();
-      onProgress(100);
-      resolve(new Blob(chunks, { type: selectedMime }));
-    };
-
-    recorder.onerror = () => {
-      if (stopped) return;
-      stopped = true;
-      cleanup();
-      reject(new Error('MediaRecorder failed while encoding video.'));
-    };
-
-    const audioStart = audioCtx.currentTime + 0.05;
-    recorder.start(250);
-    if (source) {
-      source.start(audioStart);
-    }
-
-    const drawTick = () => {
-      if (stopped) return;
-      const elapsed = Math.max(0, audioCtx.currentTime - audioStart);
-      analyser.getByteFrequencyData(freqData);
-
-      drawBroadcastFrame({
-        ctx,
-        width,
-        height,
-        edition,
-        currentTime: elapsed,
-        duration,
-        backdropImg,
-        audioLevels: freqData,
-      });
-
-      const pct = Math.min(99, Math.round((elapsed / duration) * 100));
-      onProgress(pct);
-
-      if (elapsed >= duration + 0.2) {
+      const handleAbort = () => {
+        if (stopped) return;
+        stopped = true;
         if (recorder.state !== 'inactive') {
           recorder.stop();
         }
-        return;
-      }
-      rafId = requestAnimationFrame(drawTick);
-    };
+        cleanup();
+        reject(new Error('Video rendering cancelled.'));
+      };
 
-    drawTick();
-  });
+      signal?.addEventListener('abort', handleAbort, { once: true });
+
+      recorder.onstop = () => {
+        if (stopped) return;
+        stopped = true;
+        cleanup();
+        onProgress(100);
+        resolve(new Blob(chunks, { type: selectedMime }));
+      };
+
+      recorder.onerror = () => {
+        if (stopped) return;
+        stopped = true;
+        cleanup();
+        reject(new Error('MediaRecorder failed while encoding video.'));
+      };
+
+      const audioStart = audioCtx.currentTime + 0.05;
+      recorder.start(1000);
+      if (supportsManualFrameCapture) {
+        videoTrack?.requestFrame?.();
+      }
+      if (source) {
+        source.start(audioStart);
+      }
+
+      const stepFrame = () => {
+        if (stopped) return;
+        const elapsed = Math.max(0, audioCtx.currentTime - audioStart);
+        const frameIdx = Math.floor(elapsed / FRAME_INTERVAL_SEC);
+
+        if (frameIdx > lastDrawnFrameIdx || elapsed >= duration) {
+          lastDrawnFrameIdx = frameIdx;
+          analyser.getByteFrequencyData(freqData);
+
+          drawBroadcastFrame({
+            ctx,
+            width,
+            height,
+            edition,
+            currentTime: Math.min(elapsed, duration),
+            duration,
+            backdropImg,
+            audioLevels: freqData,
+          });
+
+          if (supportsManualFrameCapture) {
+            videoTrack?.requestFrame?.();
+          }
+
+          const pct = Math.min(99, Math.round((elapsed / duration) * 100));
+          if (pct !== lastReportedPct) {
+            lastReportedPct = pct;
+            onProgress(pct);
+          }
+        }
+
+        if (elapsed >= duration + 0.15) {
+          if (recorder.state !== 'inactive') {
+            recorder.stop();
+          }
+          return;
+        }
+      };
+
+      // Background Web Worker keeps 30fps ticks alive even if the browser tab is hidden/minimized
+      if (typeof Worker !== 'undefined') {
+        try {
+          const blob = new Blob(
+            ['setInterval(function(){ postMessage(0); }, 33);'],
+            { type: 'application/javascript' }
+          );
+          workerUrl = URL.createObjectURL(blob);
+          worker = new Worker(workerUrl);
+          worker.onmessage = () => {
+            if (typeof document !== 'undefined' && document.hidden) {
+              stepFrame();
+            }
+          };
+        } catch {
+          worker = null;
+        }
+      }
+
+      const drawLoop = () => {
+        if (stopped) return;
+        stepFrame();
+        if (!stopped) {
+          rafId = requestAnimationFrame(drawLoop);
+        }
+      };
+
+      rafId = requestAnimationFrame(drawLoop);
+    });
+  } catch (err) {
+    try {
+      source?.stop();
+    } catch {
+      // ignore
+    }
+    for (const fn of cleanupNodes) fn();
+    combinedStream?.getTracks().forEach((track) => track.stop());
+    audioCtx.close().catch(() => {});
+    throw err;
+  }
 }

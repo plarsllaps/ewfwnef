@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { getDataDir } from './storage.ts';
 import type {
   DailyEdition,
   PersistentYouTubeChannel,
@@ -9,7 +10,7 @@ import type {
   YouTubeUploadRecord,
 } from '../src/types/studio.ts';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DATA_DIR = getDataDir();
 const OAUTH_STORE_FILE = path.resolve(DATA_DIR, 'youtube-oauth.json');
 
 const YOUTUBE_SCOPES = [
@@ -65,24 +66,6 @@ export function getAppBaseUrl(): string {
 
 export function getOAuthCallbackUrl(): string {
   return `${getAppBaseUrl()}/api/youtube/oauth/callback`;
-}
-
-export function getCronEndpointUrl(): string {
-  return `${getAppBaseUrl()}/api/cron/daily`;
-}
-
-export function isCronConfigured(): boolean {
-  return Boolean((process.env.CRON_SECRET || '').trim());
-}
-
-export function verifyCronSecretHeader(provided: string | undefined): boolean {
-  const expected = (process.env.CRON_SECRET || '').trim();
-  if (!expected || !provided) return false;
-  const trimmed = provided.trim();
-  const a = Buffer.from(expected, 'utf-8');
-  const b = Buffer.from(trimmed, 'utf-8');
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
 }
 
 function getEncryptionKey(): Buffer {
@@ -544,31 +527,38 @@ export async function uploadEditionFileWithPersistentOAuth(params: {
     tags.push('Shorts');
   }
 
-  const initRes = await fetch(
-    'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status',
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json; charset=UTF-8',
-        'X-Upload-Content-Length': String(videoBuffer.length),
-        'X-Upload-Content-Type': 'video/webm',
-      },
-      body: JSON.stringify({
-        snippet: {
-          title,
-          description,
-          tags,
-          categoryId: '28',
+  const initiateResumable = async (token: string) =>
+    fetch(
+      'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json; charset=UTF-8',
+          'X-Upload-Content-Length': String(videoBuffer.length),
+          'X-Upload-Content-Type': 'video/webm',
         },
-        status: {
-          privacyStatus,
-          selfDeclaredMadeForKids: false,
-          containsSyntheticMedia: true,
-        },
-      }),
-    }
-  );
+        body: JSON.stringify({
+          snippet: {
+            title,
+            description,
+            tags,
+            categoryId: '28',
+          },
+          status: {
+            privacyStatus,
+            selfDeclaredMadeForKids: false,
+            containsSyntheticMedia: true,
+          },
+        }),
+      }
+    );
+
+  let initRes = await initiateResumable(accessToken);
+  if (initRes.status === 401) {
+    const refreshedToken = await getFreshServerAccessToken(true);
+    initRes = await initiateResumable(refreshedToken);
+  }
 
   if (!initRes.ok) {
     const errPayload = (await initRes.json().catch(() => ({}))) as {

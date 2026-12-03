@@ -6,6 +6,7 @@ import {
 import { fetchLiveTechHeadlines } from './newsFeed.ts';
 import type {
   BroadcastSegmentTiming,
+  EditionSlot,
   GroundingSource,
   NearestHoliday,
   TechStory,
@@ -28,6 +29,33 @@ function getAiClient(): GoogleGenAI {
       },
     },
   });
+}
+
+// speechMetadata and speechConfig require v1beta on @google/genai >= 3.0.0.
+let cachedTtsAi: { apiKey: string; client: GoogleGenAI } | null = null;
+
+function getTtsAiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error(
+      'GEMINI_API_KEY is not configured. Add your Gemini API key in Settings > Secrets.'
+    );
+  }
+  if (!cachedTtsAi || cachedTtsAi.apiKey !== apiKey) {
+    cachedTtsAi = {
+      apiKey,
+      client: new GoogleGenAI({
+        apiKey,
+        apiVersion: 'v1beta',
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      }),
+    };
+  }
+  return cachedTtsAi.client;
 }
 
 export function formatGeminiError(err: unknown): {
@@ -148,12 +176,15 @@ interface ParsedBriefingJson {
 export async function generateDailyTechBriefing(params: {
   dateISO: string;
   dayLabel: string;
+  editionSlot?: EditionSlot;
   nearestHoliday: NearestHoliday;
   voiceMode: VoiceMode;
   voiceName: VoiceName;
 }): Promise<GeneratedBriefingResult> {
-  const { dateISO, dayLabel, nearestHoliday, voiceMode, voiceName } = params;
+  const { dateISO, dayLabel, editionSlot = 'morning', nearestHoliday, voiceMode, voiceName } = params;
   const ai = getAiClient();
+  const isEvening = editionSlot === 'evening';
+  const editionDescriptor = isEvening ? 'Night Edition' : 'Morning Edition';
 
   // Step 1: Fetch real-time tech headlines directly from free public RSS/HN feeds (zero Gemini Search quota!)
   const liveHeadlines = await fetchLiveTechHeadlines();
@@ -184,15 +215,15 @@ export async function generateDailyTechBriefing(params: {
   try {
     const response = await ai.models.generateContent({
       model: 'gemini-3.1-flash-lite',
-      contents: `Today is ${dayLabel} (${dateISO}). ${holidayTimingText}
+      contents: `Today is ${dayLabel} (${dateISO}). Broadcast slot: ${editionDescriptor}. ${holidayTimingText}
 Holiday context: ${nearestHoliday.summary}
 
-Select the 3 biggest technology stories from these live headlines and build today's video broadcast package:
+Select the 3 biggest technology stories from these live headlines and build this ${editionDescriptor.toLowerCase()} video broadcast package:
 ${headlinesPromptBlock}`,
       config: {
         thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
         systemInstruction:
-          'You are the producer of Daybreak Tech. Produce factual editorial copy and a segmented broadcast script with no markdown or stage directions. Write introNarration (18-24 words stating the day, date, nearest holiday, and days away), exactly 3 stories each with its own spoken story narration (22-26 words covering only that story), and outroNarration (8-12 words signing off cleanly). Total spoken script should stay around 95-115 words so the full video fits comfortably inside 45-54 seconds.',
+          `You are the producer of Daybreak Tech. This is the ${editionDescriptor} (${isEvening ? 'use a natural evening greeting like Good evening and frame it as tonight\'s recap' : 'use a natural morning greeting like Good morning and frame it as today\'s morning briefing'}). Produce factual editorial copy and a segmented broadcast script with no markdown or stage directions. Write introNarration (18-24 words stating the greeting, day, date, nearest holiday, and days away), exactly 3 stories each with its own spoken story narration (22-26 words covering only that story), and outroNarration (8-12 words signing off cleanly). Total spoken script should stay around 95-115 words so the full video fits comfortably inside 45-54 seconds.`,
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
@@ -272,23 +303,29 @@ ${headlinesPromptBlock}`,
 
   const stories: TechStory[] = (Array.isArray(parsed.stories) ? parsed.stories : [])
     .slice(0, 3)
-    .map((s) => ({
-      title: s.title,
-      category: s.category,
-      summary: s.summary,
-      impact: s.impact,
-      narration: (s.narration || s.summary || s.title).trim(),
-      sourceTitle: s.sourceTitle,
-      sourceUrl: s.sourceUrl,
-    }));
+    .map((s) => {
+      const title = (s.title || 'Technology Update').trim();
+      const summary = (s.summary || title).trim();
+      return {
+        title,
+        category: (s.category || 'Tech').trim(),
+        summary,
+        impact: (s.impact || 'Notable development across the technology sector.').trim(),
+        narration: (s.narration || summary || title).trim(),
+        sourceTitle: (s.sourceTitle || 'Verified Briefing').trim(),
+        sourceUrl: (s.sourceUrl || '').trim(),
+      };
+    });
 
   const introText = (
     parsed.introNarration ||
-    `Today is ${dayLabel}. ${holidayTimingText}`
+    `${isEvening ? 'Good evening' : 'Good morning'}, today is ${dayLabel}. ${holidayTimingText}`
   ).trim();
   const outroText = (
     parsed.outroNarration ||
-    'Thanks for watching Daybreak Tech. See you tomorrow.'
+    (isEvening
+      ? 'Thanks for watching Daybreak Tech Night Edition. See you in the morning.'
+      : 'Thanks for watching Daybreak Tech. See you tonight.')
   ).trim();
 
   const segmentInputs: SegmentScriptInput[] = [
@@ -322,7 +359,8 @@ ${headlinesPromptBlock}`,
 
   if (voiceMode === 'gemini') {
     try {
-      const ttsResponse = await ai.models.generateContent({
+      const ttsAi = getTtsAiClient();
+      const ttsResponse = await ttsAi.models.generateContent({
         model: 'gemini-3.8-flash-lite-tts',
         contents: [
           {
@@ -356,6 +394,8 @@ ${headlinesPromptBlock}`,
         wavBuffer = Buffer.from(base64Audio, 'base64');
         audioDurationSec = parseWavDurationSeconds(wavBuffer);
         segments = computeProportionalTimings(segmentInputs, audioDurationSec);
+      } else {
+        ttsWarning = 'Gemini TTS returned empty audio; switched to local Kokoro Neural TTS.';
       }
     } catch (err) {
       const formatted = formatGeminiError(err);
@@ -379,8 +419,9 @@ ${headlinesPromptBlock}`,
   }
 
   return {
-    headline: parsed.headline || `Daybreak Tech — ${dayLabel}`,
-    youtubeDescription: parsed.youtubeDescription || `${dayLabel} Tech News Briefing`,
+    headline: parsed.headline || `Daybreak Tech ${editionDescriptor} — ${dayLabel}`,
+    youtubeDescription:
+      parsed.youtubeDescription || `${dayLabel} Tech News ${editionDescriptor}`,
     tags: Array.isArray(parsed.tags) ? parsed.tags.slice(0, 8) : ['Tech News', 'Daily Briefing'],
     holidayTieIn: parsed.holidayTieIn || nearestHoliday.summary,
     stories,

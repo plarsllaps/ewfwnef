@@ -49,6 +49,10 @@ export function BroadcastPlayer({
     progress: 0,
   });
   const [viewMode, setViewMode] = useState<'studio' | 'rendered'>('studio');
+  const [backdropReadyTick, setBackdropReadyTick] = useState(0);
+  const [resolvedAudioUrl, setResolvedAudioUrl] = useState<string | null>(edition.audioUrl);
+  const [audioLoadError, setAudioLoadError] = useState<string | null>(null);
+  const audioRecoveryAttemptedRef = useRef(false);
 
   const activeRenderedUrl =
     format === 'shorts' ? edition.shortsVideoUrl || null : edition.videoUrl;
@@ -58,6 +62,9 @@ export function BroadcastPlayer({
     setCurrentTime(0);
     setDuration(edition.audioDurationSec || 42);
     setViewMode('studio');
+    setResolvedAudioUrl(edition.audioUrl);
+    setAudioLoadError(null);
+    audioRecoveryAttemptedRef.current = false;
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
@@ -65,7 +72,7 @@ export function BroadcastPlayer({
       audioRef.current.pause();
       audioRef.current.currentTime = 0;
     }
-  }, [edition.id, edition.audioDurationSec]);
+  }, [edition.id, edition.audioDurationSec, edition.audioUrl]);
 
   useEffect(() => {
     return () => {
@@ -86,21 +93,7 @@ export function BroadcastPlayer({
     loadBackdropImage(edition.backdropTheme).then((img) => {
       if (!active) return;
       backdropRef.current = img;
-      const canvas = canvasRef.current;
-      const ctx = canvas?.getContext('2d');
-      if (canvas && ctx) {
-        const effDur = format === 'shorts' ? Math.min(58, duration) : duration;
-        const info = drawBroadcastFrame({
-          ctx,
-          width: canvas.width,
-          height: canvas.height,
-          edition,
-          currentTime,
-          duration: effDur,
-          backdropImg: img,
-        });
-        setSegmentInfo(info);
-      }
+      setBackdropReadyTick((n) => n + 1);
     });
     return () => {
       active = false;
@@ -108,9 +101,9 @@ export function BroadcastPlayer({
   }, [edition.backdropTheme]);
 
   useEffect(() => {
-    if (isPlaying) return;
+    if (isPlaying || viewMode !== 'studio') return;
     const canvas = canvasRef.current;
-    const ctx = canvas?.getContext('2d');
+    const ctx = canvas?.getContext('2d', { alpha: false });
     if (canvas && ctx) {
       const effDur = format === 'shorts' ? Math.min(58, duration) : duration;
       const info = drawBroadcastFrame({
@@ -124,22 +117,25 @@ export function BroadcastPlayer({
       });
       setSegmentInfo(info);
     }
-  }, [edition, currentTime, duration, format, isPlaying]);
+  }, [edition, currentTime, duration, format, isPlaying, viewMode, backdropReadyTick]);
 
   useEffect(() => {
     let rafId = 0;
     const baseTime = currentTime;
     const startedAt = performance.now();
+    let lastUiBucket = -1;
+    let lastSegIdx = -1;
+    let lastSegLabel = '';
 
     const tick = () => {
       const audio = audioRef.current;
       const canvas = canvasRef.current;
-      const ctx = canvas?.getContext('2d');
+      const ctx = canvas?.getContext('2d', { alpha: false });
       if (canvas && ctx) {
         let t = baseTime + (performance.now() - startedAt) / 1000;
         let dur = format === 'shorts' ? Math.min(58, duration) : duration;
 
-        if (edition.audioUrl && audio) {
+        if (resolvedAudioUrl && audio) {
           t = audio.currentTime;
           if (Number.isFinite(audio.duration) && audio.duration > 0) {
             dur = format === 'shorts' ? Math.min(58, audio.duration) : audio.duration;
@@ -147,12 +143,14 @@ export function BroadcastPlayer({
         }
 
         if (t >= dur) {
+          if (audio && !audio.paused) {
+            audio.pause();
+          }
           setCurrentTime(dur);
           setIsPlaying(false);
           return;
         }
 
-        setCurrentTime(t);
         const info = drawBroadcastFrame({
           ctx,
           width: canvas.width,
@@ -162,7 +160,17 @@ export function BroadcastPlayer({
           duration: dur,
           backdropImg: backdropRef.current,
         });
-        setSegmentInfo(info);
+
+        const uiBucket = Math.floor(t * 8);
+        if (uiBucket !== lastUiBucket) {
+          lastUiBucket = uiBucket;
+          setCurrentTime(t);
+        }
+        if (info.index !== lastSegIdx || info.label !== lastSegLabel) {
+          lastSegIdx = info.index;
+          lastSegLabel = info.label;
+          setSegmentInfo(info);
+        }
       }
       if (isPlaying) {
         rafId = requestAnimationFrame(tick);
@@ -176,17 +184,22 @@ export function BroadcastPlayer({
     return () => {
       if (rafId) cancelAnimationFrame(rafId);
     };
-  }, [isPlaying, edition, duration, format]);
+  }, [isPlaying, edition, duration, format, resolvedAudioUrl]);
 
   const togglePlay = async () => {
-    if (!edition.audioUrl) {
+    const effDur = Math.max(
+      12,
+      format === 'shorts' ? Math.min(58, duration) : duration
+    );
+
+    if (!resolvedAudioUrl) {
       if (isPlaying) {
         if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
           window.speechSynthesis.cancel();
         }
         setIsPlaying(false);
       } else {
-        if (currentTime >= totalDur) {
+        if (currentTime >= effDur - 0.05) {
           setCurrentTime(0);
         }
         if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -205,11 +218,17 @@ export function BroadcastPlayer({
       audio.pause();
       setIsPlaying(false);
     } else {
+      setAudioLoadError(null);
+      if (audio.currentTime >= effDur - 0.05 || audio.ended) {
+        audio.currentTime = 0;
+        setCurrentTime(0);
+      }
       try {
         await audio.play();
         setIsPlaying(true);
       } catch {
         setIsPlaying(false);
+        setAudioLoadError('Unable to start narration audio playback.');
       }
     }
   };
@@ -223,7 +242,7 @@ export function BroadcastPlayer({
     const clamped = Math.min(Math.max(0, nextSec), totalDur);
     setCurrentTime(clamped);
     if (
-      !edition.audioUrl &&
+      !resolvedAudioUrl &&
       isPlaying &&
       typeof window !== 'undefined' &&
       'speechSynthesis' in window
@@ -235,7 +254,7 @@ export function BroadcastPlayer({
       audioRef.current.currentTime = clamped;
     }
     const canvas = canvasRef.current;
-    const ctx = canvas?.getContext('2d');
+    const ctx = canvas?.getContext('2d', { alpha: false });
     if (canvas && ctx) {
       const info = drawBroadcastFrame({
         ctx,
@@ -261,6 +280,12 @@ export function BroadcastPlayer({
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
             <span className="font-mono text-amber-400">{edition.dateISO}</span>
+            {edition.editionSlot && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>{edition.editionSlot === 'evening' ? 'Night Edition' : 'Morning Edition'}</span>
+              </>
+            )}
             <span aria-hidden="true">·</span>
             <span>{edition.nearestHoliday.name}</span>
             <span aria-hidden="true">·</span>
@@ -358,27 +383,51 @@ export function BroadcastPlayer({
           )}
         </div>
 
-        {edition.audioUrl && (
+        {resolvedAudioUrl && (
           <audio
-            key={edition.audioUrl}
+            key={resolvedAudioUrl}
             ref={audioRef}
-            src={edition.audioUrl}
+            src={resolvedAudioUrl}
             preload="auto"
             onLoadedMetadata={(e) => {
               const dur = e.currentTarget.duration;
               if (Number.isFinite(dur) && dur > 1) setDuration(dur);
+              setAudioLoadError(null);
             }}
             onEnded={() => {
               setIsPlaying(false);
+              setCurrentTime(totalDur);
+            }}
+            onError={async () => {
+              setIsPlaying(false);
+              if (!audioRecoveryAttemptedRef.current) {
+                audioRecoveryAttemptedRef.current = true;
+                try {
+                  const res = await fetch(`/api/editions/${edition.id}/ensure-audio`, {
+                    method: 'POST',
+                  });
+                  if (res.ok) {
+                    const data = (await res.json()) as { audioUrl?: string };
+                    if (data.audioUrl) {
+                      setResolvedAudioUrl(data.audioUrl);
+                      setAudioLoadError(null);
+                      return;
+                    }
+                  }
+                } catch {
+                  // Fall through to error notice
+                }
+              }
+              setAudioLoadError('Could not load generated narration audio.');
             }}
             className="hidden"
           />
         )}
       </div>
 
-      {edition.ttsWarning && (
+      {(edition.ttsWarning || audioLoadError) && (
         <div className="mt-3 rounded-lg border border-amber-700/60 bg-amber-950/30 px-3.5 py-2.5 text-xs text-amber-200">
-          {edition.ttsWarning}
+          {audioLoadError || edition.ttsWarning}
         </div>
       )}
 
