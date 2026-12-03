@@ -24,6 +24,7 @@
       devShells = forAllSystems (pkgs: _system:
         let
           lib = pkgs.lib;
+          nodePkg = pkgs.nodejs_24 or pkgs.nodejs_22;
           linuxLibPath = lib.makeLibraryPath [
             pkgs.stdenv.cc.cc.lib
             pkgs.zlib
@@ -32,7 +33,7 @@
         {
           default = pkgs.mkShell {
             packages = with pkgs; [
-              nodejs_22
+              nodePkg
               python3
               pkg-config
               curl
@@ -42,6 +43,7 @@
               ${lib.optionalString pkgs.stdenv.isLinux ''
                 export LD_LIBRARY_PATH="${linuxLibPath}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
               ''}
+              export ONNXRUNTIME_NODE_INSTALL_CUDA="''${ONNXRUNTIME_NODE_INSTALL_CUDA:-skip}"
               echo "Daybreak Tech Nix dev environment ready (node $(node --version))"
               echo "  1. cp -n .env.example .env  # set GEMINI_API_KEY"
               echo "  2. npm install              # once, if node_modules is missing"
@@ -53,6 +55,7 @@
       apps = forAllSystems (pkgs: _system:
         let
           lib = pkgs.lib;
+          nodePkg = pkgs.nodejs_24 or pkgs.nodejs_22;
           linuxLibPath = lib.makeLibraryPath [
             pkgs.stdenv.cc.cc.lib
             pkgs.zlib
@@ -60,7 +63,7 @@
           runner = pkgs.writeShellApplication {
             name = "daybreak-tech";
             runtimeInputs = with pkgs; [
-              nodejs_22
+              nodePkg
               python3
               pkg-config
             ];
@@ -68,6 +71,7 @@
               ${lib.optionalString pkgs.stdenv.isLinux ''
                 export LD_LIBRARY_PATH="${linuxLibPath}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
               ''}
+              export ONNXRUNTIME_NODE_INSTALL_CUDA="''${ONNXRUNTIME_NODE_INSTALL_CUDA:-skip}"
               if [ ! -d node_modules ]; then
                 echo "Installing npm dependencies in $(pwd)..."
                 npm install
@@ -85,7 +89,7 @@
           fhsEnv = pkgs.buildFHSEnv {
             name = "daybreak-tech-fhs";
             targetPkgs = p: with p; [
-              nodejs_22
+              (p.nodejs_24 or p.nodejs_22)
               stdenv.cc.cc.lib
               zlib
               python3

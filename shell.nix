@@ -2,6 +2,7 @@
 
 let
   lib = pkgs.lib;
+  nodePkg = pkgs.nodejs_24 or pkgs.nodejs_22;
   linuxLibPath = lib.makeLibraryPath [
     pkgs.stdenv.cc.cc.lib
     pkgs.zlib
@@ -9,7 +10,7 @@ let
 in
 pkgs.mkShell {
   packages = with pkgs; [
-    nodejs_22
+    nodePkg
     python3
     pkg-config
     curl
@@ -19,6 +20,7 @@ pkgs.mkShell {
     ${lib.optionalString pkgs.stdenv.isLinux ''
       export LD_LIBRARY_PATH="${linuxLibPath}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     ''}
+    export ONNXRUNTIME_NODE_INSTALL_CUDA="''${ONNXRUNTIME_NODE_INSTALL_CUDA:-skip}"
     echo "Daybreak Tech Nix shell ready (node $(node --version)). Run: npm install && npm run dev"
   '';
 }

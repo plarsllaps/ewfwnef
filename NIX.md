@@ -10,12 +10,15 @@ This project uses the browser's Canvas/MediaRecorder renderer for broadcast vide
 
 1. Enter the Nix dev shell:
    ```bash
-   # With Nix flakes:
-   nix develop
-
-   # Or without flakes:
+   # Works on default NixOS setups without experimental features:
    nix-shell
+
+   # Or with Nix flakes enabled:
+   nix develop
+   # (if nix-command/flakes aren't enabled globally):
+   nix --extra-experimental-features "nix-command flakes" develop
    ```
+   Both shells set `LD_LIBRARY_PATH` and `ONNXRUNTIME_NODE_INSTALL_CUDA=skip` so `npm install` uses CPU ONNX Runtime cleanly without trying to download CUDA tarballs.
 
 2. Create your `.env` file:
    ```bash
